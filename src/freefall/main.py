@@ -24,7 +24,15 @@ def _try_summon_existing() -> bool:
         return False
 
 
-def _start_instance_listener(on_summon) -> socket.socket | None:
+def _already_running() -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", _SINGLE_INSTANCE_PORT), timeout=0.35).close()
+        return True
+    except OSError:
+        return False
+
+
+def _start_instance_listener(on_summon, on_quit=None) -> socket.socket | None:
     try:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -39,8 +47,11 @@ def _start_instance_listener(on_summon) -> socket.socket | None:
                 conn, _ = srv.accept()
                 with conn:
                     data = conn.recv(64)
-                    if b"SUMMON" in data:
+                    # Whole-message match: a web page can reach this port, but cannot send only this.
+                    if data == b"SUMMON\n":
                         on_summon()
+                    elif data == b"QUIT\n" and on_quit is not None:
+                        on_quit()
             except OSError:
                 break
 
@@ -92,9 +103,12 @@ def main() -> int:
         default=None,
         help="Inference backend (default: llama — headless CUDA 12 llama-server)",
     )
+    parser.add_argument("--quiet", action="store_true", help="Start out of sight (used when opening at sign-in)")
     parser.add_argument("--model", type=str, default=None, help="Override LLM model id")
     args = parser.parse_args()
 
+    if args.quiet and _already_running():
+        return 0
     if _try_summon_existing():
         return 0
 
@@ -111,9 +125,13 @@ def main() -> int:
     from freefall.ui.overlay import VisualOverlay
     from freefall.ui import theme
     from freefall.ui.settings import SettingsWindow
+    from freefall.ui.setup_window import SetupWindow
+    from freefall import setup
+    from freefall.llm.launcher import has_fast_engine, has_model, own_engine, server_running
     from freefall.ui.signals import UISignals
     from freefall.voice.audio import VoicePipeline
     from freefall.voice.cues import SpatialSoundCues
+    from freefall.voice.stt import voice_on_disk
     from freefall.voice.tts import LocalTTS
     from freefall.win32_utils import get_window_rect, pass_clicks_through
     from freefall.agent.memory import UserMemory
@@ -134,6 +152,9 @@ def main() -> int:
         cfg.voice.tts_enabled = saved.get_setting("spoken_replies")
     if isinstance(saved.get_setting("sounds"), bool):
         cfg.voice.sound_cues_enabled = saved.get_setting("sounds")
+    model = saved.get_setting("model")
+    if not args.model and cfg.llm.backend == "llama" and isinstance(model, str) and Path(model).is_file():
+        cfg.llm.model = model
     if isinstance(saved.get_setting("web_lookup"), bool):
         cfg.web.enabled = saved.get_setting("web_lookup")
     if isinstance(saved.get_setting("plan_ahead"), bool):
@@ -174,6 +195,7 @@ def main() -> int:
         cues.play("override")
         if controller_holder:
             controller_holder[0].abort(f"Kill switch: {reason}")
+        signals.kill_pressed.emit()
 
     def _on_ptt_down() -> None:
         tts.stop_speaking()
@@ -205,6 +227,7 @@ def main() -> int:
         on_annotation=signals.annotation_event.emit,
         on_confirm_needed=signals.confirm_needed.emit,
         on_model_ready=signals.model_ready.emit,
+        on_problem=signals.problem.emit,
         on_speak=tts.speak,
         on_mission=signals.mission_event.emit,
         on_spec_pill=signals.spec_pill_event.emit,
@@ -228,15 +251,22 @@ def main() -> int:
         on_spectrum=signals.voice_spectrum.emit,
         on_listening=signals.voice_listening.emit,
         on_status=lambda msg: signals.log_event.emit("system", msg),
+        on_problem=signals.voice_problem.emit,
         # Holding the talk key silences Freefall at once. When always listening, the sound that started
         # may be its own voice, so it keeps talking until real words from someone else arrive.
         on_speech_start=lambda: tts.stop_speaking() if voice_holder and voice_holder[0].is_push_to_talk else None,
-        on_speculative=controller.execute_speculative,
+        # While someone is trying the keys, what they say is shown and not acted on.
+        on_speculative=lambda action: None if practising() else controller.execute_speculative(action),
     )
     voice_holder.append(voice)
 
     memory = controller.memory
     settings_holder: list[SettingsWindow] = []
+    setup_holder: list[SetupWindow] = []
+    asked_model: list[str] = []  # the model just picked in Settings, saved once it has loaded
+
+    def practising() -> bool:
+        return bool(setup_holder) and setup_holder[0].phase == "ready"
 
     def _submit(text: str) -> None:
         tts.stop_speaking()
@@ -267,6 +297,13 @@ def main() -> int:
         cfg.web.enabled = on
         memory.set_setting("web_lookup", on)
 
+    def _switch_model(model_id: str) -> None:
+        if controller.is_running:
+            hud.notice("Finish or stop the current task, then switch models.")
+            return
+        asked_model[:] = [model_id]
+        controller.switch_model(model_id)
+
     def _local_models() -> list[dict]:
         return controller.llm_client.list_local_models_metadata()
 
@@ -290,7 +327,10 @@ def main() -> int:
             on_always_listen=_set_listening,
             on_plan_ahead=_set_plan,
             on_instructions=lambda text: memory.set_setting("instructions", text),
-            on_model=controller.switch_model,
+            on_model=_switch_model,
+            opens_at_sign_in=setup.opens_at_sign_in(),
+            on_sign_in=setup.set_open_at_sign_in,
+            on_show_keys=_show_keys,
             web_lookup=cfg.web.enabled,
             on_web_lookup=_set_web,
         )
@@ -332,7 +372,7 @@ def main() -> int:
         voice_available=cfg.voice.enabled,
         last_touched=lambda: monitor.last_human_commit,
     )
-    act_show.triggered.connect(hud.toggle_summon)
+    act_show.triggered.connect(lambda: _summon())
 
     # The bar floats over other apps. If Freefall needs to click something beneath it, let that click through.
     hud_hwnd = int(hud.winId())
@@ -354,21 +394,59 @@ def main() -> int:
             cues.play("done")
         elif kind in ("reply", "ask"):
             hud.show_reply(message, asking=kind == "ask")
-        elif kind == "error" or (kind == "warn" and not controller.is_running):
-            hud.notice(message)
+
+    def _on_problem(text: str, fix: str) -> None:
+        asked_model.clear()
+        if settings_holder and settings_holder[0].isVisible():
+            active = controller.llm_client.active_model
+            settings_holder[0].set_models(_local_models(), active.id if active else "")
+        if setup_holder and setup_holder[0].phase == "load":
+            window = setup_holder[0]
+            again = lambda: (window.show_loading(), controller.retry_model())  # noqa: E731
+            # Another app's engine may be too old for this model. Our own always matches it.
+            if own_engine() is None and cfg.llm.backend in ("llama", "auto"):
+                gpu = setup.find_gpu()
+                items = setup.missing(False, True, True, gpu)
+                window.show_problem(text, again, "Get Freefall's engine", lambda: window.show_start(items, gpu))
+            else:
+                window.show_problem(text, again)
+        elif fix == "setup":
+            hud.notice(text, "Fix", _open_setup)
+        else:
+            hud.notice(text)
+
+    def _on_voice_problem(text: str) -> None:
+        if practising():
+            setup_holder[0].voice_problem(text or "Voice needs a small download first")
+        elif text:
+            hud.notice(text)
+        else:
+            hud.notice("Voice needs a small download first.", "Add voice", _open_setup)
 
     def _on_model_ready(info) -> None:
         hud.model_ready()
+        if asked_model and Path(asked_model[0]).stem.lower() in info.id.lower():
+            memory.set_setting("model", asked_model.pop())
+        if setup_holder and setup_holder[0].phase == "load":
+            _show_keys(first_time=True)
         if settings_holder and settings_holder[0].isVisible():
             settings_holder[0].set_models(_local_models(), info.id)
 
     def _on_listening(active: bool) -> None:
         cues.set_mic_active(active)
+        if practising():
+            if active:
+                setup_holder[0].tried("talk")
+            setup_holder[0].push_levels([0.0] * 5, active)
+            return
         hud.set_listening(active)
 
     def _on_transcript(text: str, _ms: float) -> None:
         if tts.heard_itself(text):
             return  # the microphone picked up Freefall's own voice
+        if practising():
+            setup_holder[0].heard(text)
+            return
         tts.stop_speaking()
         hud.show_transcript(text)
         _submit(text)
@@ -376,6 +454,98 @@ def main() -> int:
     def _on_confirm(risk) -> None:
         cues.play("confirm")
         hud.show_confirm(risk)
+
+    def _on_levels(_level: float, bands: list, talking: bool) -> None:
+        (setup_holder[0] if practising() else hud).push_levels(bands, talking)
+
+    # ---------- setup and the introduction
+
+    live: list[bool] = []
+
+    def _go_live(show_bar: bool) -> None:
+        """Start the model and the ears. Safe to call again after setup added something."""
+        if live:
+            controller.retry_model()
+            voice.warm_up() if voice.has_microphone else voice.start()
+            return
+        live.append(True)
+        overlay.show()
+        if show_bar:
+            hud.show()
+        monitor.start()
+        controller.start()
+        voice.start()
+
+    def _summon() -> None:
+        window = setup_holder[0] if setup_holder else None
+        if window is not None and window.phase not in ("ready", "closed"):
+            window.showNormal()
+            window.raise_()
+            window.activateWindow()
+            return
+        if window is not None:
+            window.tried("open")
+        hud.toggle_summon()
+
+    def _after_setup() -> None:
+        memory.set_setting("welcomed", True)
+        _go_live(False) if not live else None
+        if not hud.isVisible() or not hud.isActiveWindow():
+            hud.toggle_summon()
+
+    def _without_voice() -> None:
+        """They would rather type. The mic button offers the download again if they change their mind."""
+        memory.set_setting("skip_voice", True)
+        if not live:
+            _go_live(True)
+            if not memory.get_setting("welcomed"):
+                _show_keys()
+
+    def _new_window() -> SetupWindow:
+        if setup_holder:
+            setup_holder[0].phase = "closed"
+            setup_holder[0].hide()
+            setup_holder[0].deleteLater()
+        window = SetupWindow(
+            on_ready_to_load=lambda: (hud.model_starting(), _go_live(False)),
+            on_done=_after_setup,
+            on_quit=(lambda: None) if live else app.quit,
+            on_skip=_without_voice,
+            leave_label="Not now" if live else "Quit",
+            voice_wanted=cfg.voice.enabled,
+        )
+        if not app_icon.isNull():
+            window.setWindowIcon(app_icon)
+        setup_holder[:] = [window]
+        return window
+
+    def _show_keys(first_time: bool = False) -> None:
+        window = setup_holder[0] if first_time and setup_holder else _new_window()
+        window.show_ready(voice.has_microphone, first_time, setup.opens_at_sign_in())
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _missing() -> list[setup.Item]:
+        local = cfg.llm.backend in ("llama", "auto") and cfg.llm.auto_start_backend
+        has_voice = not cfg.voice.enabled or voice_on_disk(cfg.voice)
+        if local and controller.llm_client.active_model is None and server_running():
+            local = False  # a model is already being served on this PC
+        if not local or (controller.llm_client.active_model is not None and has_voice):
+            return []
+        return setup.missing(has_fast_engine(), has_model(cfg.llm.model), has_voice, setup.find_gpu())
+
+    def _open_setup() -> None:
+        """Opened from the bar: fetch what is missing, or start the model again if nothing is."""
+        items = _missing()
+        if not items:
+            hud.model_starting()
+            controller.retry_model()
+            return
+        window = _new_window()
+        window.show_start(items, setup.find_gpu(), only_voice=all(i.what == "voice" for i in items))
+        window.show()
+        window.activateWindow()
 
     # Every signal arrives on the Qt thread, whichever thread sent it
     signals.state_changed.connect(_on_state)
@@ -388,33 +558,42 @@ def main() -> int:
     signals.model_ready.connect(_on_model_ready)
     signals.mission_event.connect(hud.update_mission)
     signals.spec_pill_event.connect(lambda _pid, _label, st, _ms: cues.play("spec") if st == "verified" else None)
-    signals.voice_spectrum.connect(lambda _level, bands, talking: hud.push_levels(bands, talking))
+    signals.voice_spectrum.connect(_on_levels)
+    signals.problem.connect(_on_problem)
+    signals.voice_problem.connect(_on_voice_problem)
+    signals.kill_pressed.connect(lambda: setup_holder[0].tried("stop") if practising() else None)
     signals.voice_listening.connect(_on_listening)
-    signals.voice_preview.connect(hud.show_transcript)
+    signals.voice_preview.connect(lambda text: setup_holder[0].heard(text) if practising() else hud.show_transcript(text))
     signals.voice_transcript.connect(_on_transcript)
-    signals.toggle_hud.connect(hud.toggle_summon)
+    signals.toggle_hud.connect(_summon)
 
     # System tray icon + single-instance summon listener
-    ipc_sock = _start_instance_listener(signals.toggle_hud.emit)
+    ipc_sock = _start_instance_listener(signals.toggle_hud.emit, signals.quit_asked.emit)
     tray = None
     if QSystemTrayIcon.isSystemTrayAvailable() and not app_icon.isNull():
         tray = QSystemTrayIcon(app_icon, app)
         tray.setToolTip("Freefall (Alt+Space)")
         tray.setContextMenu(menu)
         tray.activated.connect(
-            lambda reason: hud.toggle_summon()
+            lambda reason: _summon()
             if reason == QSystemTrayIcon.ActivationReason.Trigger
             else None
         )
         tray.show()
 
-    # Start subsystems
+    signals.quit_asked.connect(app.quit)
+
+    # Start. A PC that lacks something gets the setup window first, and nothing else on screen.
     tts.start()
-    overlay.show()
-    hud.show()
-    monitor.start()
-    controller.start()
-    voice.start()
+    needs = _missing()
+    only_voice = all(i.what == "voice" for i in needs)
+    if needs and not (only_voice and (args.quiet or memory.get_setting("skip_voice"))):
+        _open_setup()
+    else:
+        _go_live(show_bar=not args.quiet)
+        if not memory.get_setting("welcomed") and not args.quiet:
+            _show_keys()
+
     def _cleanup() -> None:
         tts.stop()
         if ipc_sock is not None:

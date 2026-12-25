@@ -28,7 +28,7 @@ from freefall.capture.uia import UIAExtractor, UISnapshot
 from freefall.config import FreefallConfig
 from freefall.input.executor import InputExecutor
 from freefall.input.monitor import HardwareSafetyMonitor
-from freefall.llm.client import LocalLLMClient, ModelInfo, StreamMetrics
+from freefall.llm.client import LocalLLMClient, ModelInfo, ModelUnavailable, StreamMetrics
 from freefall.llm.prompts import SYSTEM_PROMPT, build_step_message
 from freefall.win32_utils import (
     focus_window_by_hwnd,
@@ -249,6 +249,8 @@ class AgentCallbacks:
     on_telemetry: Callable[[TelemetryEvent], None] = lambda ev: None
     on_confirm_needed: Callable[[RiskAssessment], None] = lambda risk: None
     on_model_ready: Callable[[ModelInfo], None] = lambda info: None
+    # Something the person has to know about: (plain sentence, "setup" when setup can fix it)
+    on_problem: Callable[[str, str], None] = lambda text, fix: None
     on_speak: Callable[[str], None] = lambda text: None
     on_clear_marks: Callable[[], None] = lambda: None
     on_mission: Callable[[dict[str, Any]], None] = lambda data: None
@@ -500,7 +502,16 @@ class AgentController:
             mode = "reads the screen as text and images" if self._llm.vision_available else "reads the screen as text only"
             self._cb.on_log("system", f"Connected to {info.id} ({mode})")
         except Exception as exc:
-            self._cb.on_log("warn", str(exc))
+            self._report_model_problem(exc)
+
+    def _report_model_problem(self, exc: Exception) -> None:
+        known = isinstance(exc, ModelUnavailable)
+        self._cb.on_log("error", f"Model: {exc} {exc.detail if known else ''}".strip())
+        self._cb.on_problem(str(exc) if known else "The model couldn't start.", "setup")
+
+    def retry_model(self) -> None:
+        """Look for the model again, after setup or once the person has freed the graphics card."""
+        self._schedule(self._probe_llm_startup())
 
     def refresh_models(self, on_done: Callable[[list[str], str], None]) -> None:
         async def _fetch() -> None:
@@ -516,22 +527,26 @@ class AgentController:
     def switch_model(self, model_id: str) -> None:
         if self._cfg.llm.backend == "llama" and (model_id.lower().endswith(".gguf") or "\\" in model_id or "/" in model_id or any(k in model_id.lower() for k in ("gemma", "qwen", "bonsai"))):
             if self._is_running:
-                self._cb.on_log("warn", "Finish or stop the current task before hot-swapping local model weights.")
+                self._cb.on_problem("Finish or stop the current task, then switch models.", "")
                 return
 
             async def _swap() -> None:
-                short = model_id.split("\\")[-1].split("/")[-1]
-                self._cb.on_state("acting", f"Loading local model {short}…")
-                self._cb.on_log("system", f"Hot-swapping llama-server to {short}…")
+                before = self._cfg.llm.model
+                self._cb.on_state("loading", "Switching models")
                 try:
                     info = await self._llm.hot_swap_local_model(model_id)
                     self._cb.on_model_ready(info)
-                    mode = "Hybrid Vision + UIA" if self._llm.vision_available else "Hyper-Fast UIA Mode"
-                    self._cb.on_state("idle", f"Ready · {short}")
-                    self._cb.on_log("system", f"Switched local model to {info.id} ({mode})")
+                    self._cb.on_state("idle", "Switched models")
+                    self._cb.on_log("system", f"Switched local model to {info.id}")
                 except Exception as exc:
-                    self._cb.on_state("idle", "Model switch failed")
-                    self._cb.on_log("error", str(exc))
+                    self._cb.on_log("error", f"Model switch: {exc} {getattr(exc, 'detail', '')}")
+                    try:
+                        self._cb.on_model_ready(await self._llm.hot_swap_local_model(before))
+                        self._cb.on_state("idle", "")
+                        self._cb.on_problem(f"{exc} Freefall went back to the one you had.", "")
+                    except Exception as again:
+                        self._cb.on_state("idle", "")
+                        self._report_model_problem(again)
 
             self._schedule(_swap())
             return
@@ -844,14 +859,14 @@ class AgentController:
                 }
             )
 
-        _emit_mission("running", "Reading the screen")
+        _emit_mission("running", "Reading the screen" if self._llm.active_model else "Starting the model")
 
         try:
             info = self._llm.active_model or await self._llm.ensure_ready()
             self._cb.on_model_ready(info)
         except Exception as exc:
-            self._cb.on_state("idle", "The model isn't running. Open Settings and pick a model to start it")
-            self._cb.on_log("error", str(exc))
+            self._cb.on_state("idle", "")
+            self._report_model_problem(exc)
             self._is_running = False
             return
 
@@ -2106,8 +2121,8 @@ class AgentController:
                     )
             else:
                 final_outcome = Outcome.STEP_LIMIT
-                final_summary = f"Reached step limit ({self._cfg.speed.max_steps_per_task})"
-                self._cb.on_state("idle", f"Reached step limit ({self._cfg.speed.max_steps_per_task})")
+                final_summary = f"Paused after {self._cfg.speed.max_steps_per_task} steps. Say \"continue\" to keep going"
+                self._cb.on_state("idle", final_summary)
                 self._cb.on_log("warn", "Paused at step limit — send a follow-up to continue.")
         except asyncio.CancelledError:
             final_outcome = Outcome.INTERRUPTED

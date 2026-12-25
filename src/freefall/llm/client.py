@@ -15,7 +15,7 @@ import httpx
 
 from freefall.config import LLMConfig
 from freefall.llm.constraints import FREEFALL_ACTION_GBNF, should_use_grammar
-from freefall.llm.launcher import ManagedBackend, list_local_gguf_models
+from freefall.llm.launcher import ManagedBackend, find_best_local_gguf, find_cuda_llama_server, list_local_gguf_models, model_roots, port_is_free
 from freefall.llm.parser import IncrementalActionParser
 
 VISION_MODEL_HINTS = (
@@ -84,6 +84,14 @@ class StreamMetrics:
     vision_used: bool = False
 
 
+class ModelUnavailable(RuntimeError):
+    """Its text is a sentence for the person using Freefall. `detail` is for the log."""
+
+    def __init__(self, text: str, detail: str = "") -> None:
+        super().__init__(text)
+        self.detail = detail
+
+
 class LocalLLMClient:
     """Persistent async HTTP client with LM Studio /api/v0 smart discovery and SSE action streaming."""
 
@@ -99,9 +107,12 @@ class LocalLLMClient:
         self._vision_rejected_by_server: bool = False
         self._v0_meta: dict[str, dict[str, Any]] = {}
         self._managed_backend = ManagedBackend(port=8080, ctx_size=cfg.llama_ctx_size)
+        self._starting = asyncio.Lock()
 
     @property
     def active_model(self) -> ModelInfo | None:
+        if self._managed_backend.has_died:
+            self._active_model = None  # so the next request starts it again
         return self._active_model
 
     @property
@@ -178,16 +189,10 @@ class LocalLLMClient:
 
     @staticmethod
     def _has_mmproj_on_disk(model_id: str) -> bool:
-        lm_dir = Path.home() / ".lmstudio" / "models"
-        if not lm_dir.exists():
-            return False
         slug = model_id.lower().split("/")[-1].split(":")[0]
         if len(slug) < 5:
             return False
-        for path in lm_dir.rglob("*mmproj*.gguf"):
-            if slug[:10] in str(path).lower():
-                return True
-        return False
+        return any(slug[:10] in str(p).lower() for root in model_roots() for p in root.rglob("*mmproj*.gguf"))
 
     def _score_candidate(self, model_id: str) -> tuple[int, str]:
         """Rank models so loaded, vision-capable, VRAM-friendly models beat huge unloaded ones."""
@@ -208,6 +213,11 @@ class LocalLLMClient:
         return (score, model_id)
 
     async def ensure_ready(self) -> ModelInfo:
+        """Find or start the model. Two callers at once share one start instead of launching two servers."""
+        async with self._starting:
+            return self.active_model or await self._connect()
+
+    async def _connect(self) -> ModelInfo:
         """Connect to running backend (llama-server / LM Studio / Strata / Ollama) or auto-start headless CUDA 12 llama-server."""
         backend_urls = {
             "llama": "http://127.0.0.1:8080/v1",
@@ -219,7 +229,10 @@ class LocalLLMClient:
             self._cfg.base_url = backend_urls[self._cfg.backend]
 
         models: list[str] = []
+        detail = ""
         try:
+            if self._cfg.backend == "llama" and self._cfg.auto_start_backend and port_is_free(8080):
+                raise ConnectionError("nothing is running yet")
             models = await self.list_models()
         except Exception:
             # First check any already-running local servers when in "auto" mode
@@ -249,7 +262,7 @@ class LocalLLMClient:
             if not models and self._cfg.auto_start_backend:
                 if self._cfg.backend in ("llama", "auto"):
                     hint = "" if self._cfg.model == "auto" else self._cfg.model
-                    ok, _ = await asyncio.to_thread(self._managed_backend.start_llama_server, hint, image_max_tokens=self._cfg.image_max_tokens)
+                    ok, detail = await asyncio.to_thread(self._managed_backend.start_llama_server, hint, image_max_tokens=self._cfg.image_max_tokens)
                     if ok:
                         self._cfg.base_url = self._managed_backend.base_url
                         models = await self.list_models()
@@ -289,9 +302,15 @@ class LocalLLMClient:
                         continue
 
         if not models:
-            raise RuntimeError(
-                f"No local LLM server responded ({self._cfg.backend} @ {self._cfg.base_url}). "
-                "Run with --backend llama, start LM Studio, or start Strata."
+            if self._cfg.backend in ("llama", "auto") and not (find_cuda_llama_server() and find_best_local_gguf()):
+                raise ModelUnavailable("Freefall's model isn't on this PC yet.", detail)
+            if self._cfg.backend in ("llama", "auto"):
+                raise ModelUnavailable(
+                    "The model couldn't start. Close games or other apps that use the graphics card, then try again.",
+                    detail,
+                )
+            raise ModelUnavailable(
+                f"{self._cfg.backend} isn't running. Start it, then try again.", f"no reply at {self._cfg.base_url}"
             )
 
         if self._cfg.model and self._cfg.model.lower() != "auto":
@@ -333,29 +352,26 @@ class LocalLLMClient:
         return list_local_gguf_models()
 
     async def hot_swap_local_model(self, model_hint: str) -> ModelInfo:
-        """Transactionally stop managed llama-server, boot requested GGUF, and probe live capabilities."""
+        """Stop our own llama-server and start the chosen model. Servers other apps run are left alone."""
+        async with self._starting:
+            return await self._swap(model_hint)
+
+    async def _swap(self, model_hint: str) -> ModelInfo:
+        self._active_model = None
         self._cfg.model = model_hint
         self._vision_rejected_by_server = False
         self._supports_grammar = True
-        self._managed_backend.stop()
-        # Ensure any orphan llama-server on :8080 releases VRAM before reloading
-        await asyncio.to_thread(
-            subprocess.run,
-            ["taskkill", "/IM", "llama-server.exe", "/F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        await asyncio.sleep(0.8)
+        await asyncio.to_thread(self._managed_backend.stop)
+        await asyncio.sleep(0.8)  # the graphics card needs a moment to give the memory back
         ok, msg = await asyncio.to_thread(
             self._managed_backend.start_llama_server,
             model_hint,
-            40.0,
+            120.0,
             True,
             self._cfg.image_max_tokens,
         )
         if not ok:
-            raise RuntimeError(f"Failed to load model '{model_hint}': {msg}")
+            raise ModelUnavailable("That model couldn't start. It may be too big for this graphics card.", msg)
         self._cfg.base_url = self._managed_backend.base_url
         models = await self.list_models()
         chosen = models[0] if models else model_hint

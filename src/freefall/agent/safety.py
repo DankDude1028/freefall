@@ -248,10 +248,10 @@ def assess_action_risk(
         if activates and target_label and OUTGOING_RE.search(target_label):
             return confirm("outgoing", f'"{target_name}" sends or publishes')
         if (in_chat or in_mail) and chord == "ctrl+enter":
-            return confirm("outgoing", f'Ctrl+Enter sends in "{win_title}"')
+            return confirm("outgoing", f'This sends a message in "{win_title}"')
         # In chat apps Enter sends, and so does every line break typed as a key press.
         if in_chat and not in_search and not on_button and (presses_enter or "\n" in typed):
-            return confirm("outgoing", f'Enter sends in "{win_title}"')
+            return confirm("outgoing", f'This sends a message in "{win_title}"')
 
     # 5. Commands
     if "shell" in categories:

@@ -1,12 +1,10 @@
-# Freefall — Gemma 4 E4B + MTP Maximum-Performance Configuration (RTX 4070 Ti 12 GB)
+# Freefall settings. Choices made in the Settings window win over these.
 
 llm:
-  # Default: Headless CUDA 12 llama-server (:8080) with Flash Attention + Q8_0 KV + 57MB MTP speculative draft head
-  # Verified: 92.7-113ms UIA TTFA | 170ms Live 2560x1440 Vision | 559-673 APM (faster than $500/mo Skydive Fastest!)
+  # "llama" starts its own llama-server. "lmstudio", "strata" and "ollama" use one you run yourself.
   backend: "llama"
   base_url: "http://127.0.0.1:8080/v1"
   api_key: "local"
-  # Dedicated champion model — all GPU/VRAM resources optimized for Gemma 4 E4B + MTP + Q8_0 Vision
   model: "gemma-4-e4b"
   vision_enabled: "auto"
   temperature: 0.0

@@ -70,6 +70,7 @@ class SettingsWindow(QWidget):
         plan_ahead: bool,
         instructions: str,
         web_lookup: bool,
+        opens_at_sign_in: bool = False,
         on_speed: Callable[[str], None],
         on_spoken_replies: Callable[[bool], None],
         on_sounds: Callable[[bool], None],
@@ -78,6 +79,8 @@ class SettingsWindow(QWidget):
         on_instructions: Callable[[str], None],
         on_model: Callable[[str], None],
         on_web_lookup: Callable[[bool], None],
+        on_sign_in: Callable[[bool], bool] = lambda on: on,
+        on_show_keys: Callable[[], None] = lambda: None,
     ) -> None:
         super().__init__()
         self._c = theme.palette()
@@ -162,6 +165,18 @@ class SettingsWindow(QWidget):
             col, "Plan long tasks first", "Slower to start, steadier on long requests", plan_ahead, on_plan_ahead
         )
 
+        # Opening
+        col.addSpacing(16)
+        col.addWidget(self._heading("Opening Freefall"))
+        self._on_sign_in = on_sign_in
+        self.sign_switch = self._switch_row(
+            col, "Open when I sign in", "Waits out of sight until you press Alt+Space", opens_at_sign_in, self._sign_in
+        )
+        self.keys_button = QPushButton("Show me the keys", objectName="plain")
+        self.keys_button.setFont(theme.font(14))
+        self.keys_button.clicked.connect(on_show_keys)
+        col.addWidget(self.keys_button, 0, Qt.AlignmentFlag.AlignLeft)
+
         # Safety, stated plainly
         col.addSpacing(16)
         col.addWidget(self._heading("Always asks first"))
@@ -181,6 +196,13 @@ class SettingsWindow(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.addWidget(scroll)
         self._restyle()
+
+    def _sign_in(self, on: bool) -> None:
+        now = self._on_sign_in(on)
+        if now != on:  # Windows refused: show what is true
+            self.sign_switch.blockSignals(True)
+            self.sign_switch.setChecked(now)
+            self.sign_switch.blockSignals(False)
 
     def _heading(self, text: str) -> QLabel:
         lab = QLabel(text, objectName="heading")
@@ -228,6 +250,11 @@ class SettingsWindow(QWidget):
             #model:hover {{ background: {c.raised}; }}
             #model:focus {{ border-color: {c.accent}; }}
             #model:checked {{ background: {c.raised}; }}
+            #model:disabled {{ color: {c.muted}; }}
+            #plain {{ color: {c.text}; background: {c.raised}; border: 1px solid {c.line}; border-radius: 8px;
+                padding: 0 14px; min-height: 30px; }}
+            #plain:hover {{ background: {c.hover}; }}
+            #plain:focus {{ border-color: {c.accent}; }}
             QScrollBar:vertical {{ background: transparent; width: 10px; }}
             QScrollBar::handle:vertical {{ background: {c.hover}; border-radius: 4px; min-height: 32px; margin: 1px; }}
             QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
@@ -252,8 +279,8 @@ class SettingsWindow(QWidget):
             b.setCheckable(True)
             is_active = bool(active) and m["name"].lower() == active
             b.setChecked(is_active)
-            if is_active:
-                b.setIcon(theme.icon("check", self._c.accent))
+            # Every row has an icon, so the names line up whether or not one is ticked.
+            b.setIcon(theme.icon("check" if is_active else "none", self._c.accent))
             b.clicked.connect(lambda _on, mid=m["id"], cur=is_active, btn=b: self._pick(mid, cur, btn))
             self._model_box.addWidget(b)
         if not self._models:
@@ -262,8 +289,14 @@ class SettingsWindow(QWidget):
 
     def _pick(self, model_id: str, is_active: bool, button: QPushButton) -> None:
         button.setChecked(is_active)  # the tick moves when the model has really loaded
-        if not is_active:
-            self._on_model(model_id)
+        if is_active:
+            return
+        button.setText(f"{button.text().split('   ·   ')[0]}   ·   Starting")
+        for n in range(self._model_box.count()):
+            w = self._model_box.itemAt(n).widget()
+            if w is not None:
+                w.setEnabled(False)  # one switch at a time
+        self._on_model(model_id)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)

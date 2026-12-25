@@ -14,6 +14,9 @@ class UISignals(QObject):
     clear_marks = Signal()
     confirm_needed = Signal(object)  # RiskAssessment
     model_ready = Signal(object)  # ModelInfo
+    problem = Signal(str, str)  # (plain sentence, "setup" when setup can fix it)
+    kill_pressed = Signal()  # Esc twice
+    voice_problem = Signal(str)
     voice_spectrum = Signal(float, list, bool)  # (rms_level, 14_fft_bands, is_actively_talking)
     voice_listening = Signal(bool)
     voice_preview = Signal(str)
@@ -21,3 +24,4 @@ class UISignals(QObject):
     mission_event = Signal(object)  # dict payload for the step list
     spec_pill_event = Signal(str, str, str, float)  # (pill_id, label, state, latency_ms)
     toggle_hud = Signal()
+    quit_asked = Signal()

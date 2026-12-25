@@ -11,7 +11,7 @@ import numpy as np
 
 from freefall.config import VoiceConfig
 from freefall.voice.speculative import SpeculativeClauseDispatcher
-from freefall.voice.stt import LocalSTT
+from freefall.voice.stt import LocalSTT, voice_on_disk
 
 
 def _compute_spectrum_bands(mono: np.ndarray, n_bands: int = 14) -> list[float]:
@@ -48,6 +48,7 @@ class VoicePipeline:
         on_spectrum: Callable[[float, list[float], bool], None] | None = None,
         on_listening: Callable[[bool], None] | None = None,
         on_status: Callable[[str], None] | None = None,
+        on_problem: Callable[[str], None] | None = None,
         on_speech_start: Callable[[], None] | None = None,
         on_preview: Callable[[str], None] | None = None,
         on_speculative: Callable[[dict], tuple[bool, str] | None] | None = None,
@@ -60,6 +61,8 @@ class VoicePipeline:
         self._on_spectrum = on_spectrum
         self._on_listening = on_listening
         self._on_status = on_status
+        self._on_problem = on_problem or (lambda text: None)
+        self._failed_before = False
         self._on_speech_start = on_speech_start
         self._stt = LocalSTT(cfg)
 
@@ -89,6 +92,8 @@ class VoicePipeline:
         return self._ptt_recording or self._mode == "ptt"
 
     def toggle_mode(self) -> str:
+        if self._mode == "ptt" and self._cannot_hear():
+            return self._mode
         with self._lock:
             self._mode = "hands_free" if self._mode == "ptt" else "ptt"
             self._vad_speaking = False
@@ -112,6 +117,9 @@ class VoicePipeline:
         try:
             import sounddevice as sd  # type: ignore
 
+            if self._failed_before:  # the list of microphones is read once, so read it again
+                sd._terminate()
+                sd._initialize()
             try:
                 self._stream = sd.InputStream(
                     samplerate=self._cfg.sample_rate,
@@ -137,8 +145,37 @@ class VoicePipeline:
             threading.Thread(target=self._warmup_bg, name="freefall-stt-warmup", daemon=True).start()
         except Exception as exc:
             self._running = False
+            self._failed_before = True
+            self._stream = None
             if self._on_status:
                 self._on_status(f"Mic unavailable (text mode still works): {exc}")
+
+    @property
+    def has_microphone(self) -> bool:
+        return self._running
+
+    @property
+    def can_transcribe(self) -> bool:
+        return self._stt.ready
+
+    def warm_up(self) -> None:
+        """Load the speech model now that setup has fetched it."""
+        threading.Thread(target=self._warmup_bg, name="freefall-stt-warmup", daemon=True).start()
+
+    def _cannot_hear(self) -> bool:
+        """Say why talking won't work, instead of ignoring the key."""
+        if not self._running:
+            self.start()  # perhaps a microphone was plugged in since
+        if not self._running:
+            self._on_problem("No microphone found. Plug one in, or type instead.")
+            return True
+        if not self._stt.ready:
+            if voice_on_disk(self._cfg):
+                self._on_problem("Voice is still getting ready. Try again in a moment.")
+            else:
+                self._on_problem("")  # empty: the speech model has to be downloaded first
+            return True
+        return False
 
     def _warmup_bg(self) -> None:
         _, msg = self._stt.warm_up()
@@ -158,7 +195,7 @@ class VoicePipeline:
             self._stream = None
 
     def ptt_press(self) -> None:
-        if not self._running:
+        if not self._cfg.enabled or self._cannot_hear():
             return
         with self._lock:
             if self._ptt_recording:
@@ -223,8 +260,7 @@ class VoicePipeline:
         if self._on_listening:
             self._on_listening(self._mode == "hands_free")
         if len(chunks) > 600:
-            if self._on_status:
-                self._on_status("Voice command too long. Please repeat in shorter parts.")
+            self._on_problem("That was too long to follow. Say it in shorter parts.")
             return
         if chunks:
             audio = np.concatenate(chunks)
@@ -298,11 +334,17 @@ class VoicePipeline:
             ).start()
 
     def _transcribe_and_emit(self, audio: np.ndarray, check_wake_word: bool) -> None:
-        text, ms = self._stt.transcribe(audio)
-        if not text:
+        held_key = not check_wake_word
+        if held_key and not np.any(audio):
+            self._on_problem("Your microphone is silent. Check that it isn't muted and that Windows lets apps use it.")
             return
+        text, ms = self._stt.transcribe(audio)
         low = text.lower().strip(" .!?,")
-        if low in ("", "you", "thank you", "thanks", "bye", "mm", "hmm", "uh"):
+        # Whisper hears these in silence. With the key held and a real voice, "thanks" means thanks.
+        spoken = held_key and float(np.max(np.abs(audio))) >= self._cfg.vad_energy_threshold * 3
+        if low in ("", "you", "mm", "hmm", "uh") or (low in ("thank you", "thanks", "bye") and not spoken):
+            if held_key and audio.size > self._cfg.sample_rate * 0.6:  # a quick tap means nothing was said
+                self._on_problem("I didn't catch that. Hold Ctrl+Space while you talk.")
             return
 
         if check_wake_word and self._cfg.wake_word.strip():

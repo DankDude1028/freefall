@@ -23,6 +23,8 @@ from freefall.ui import theme  # noqa: E402
 from freefall.ui.hud import CommandHUD  # noqa: E402
 from freefall.ui.overlay import VisualOverlay  # noqa: E402
 from freefall.ui.settings import SettingsWindow  # noqa: E402
+from freefall.ui.setup_window import SetupWindow  # noqa: E402
+from freefall import setup  # noqa: E402
 
 out = Path(sys.argv[1] if len(sys.argv) > 1 else "docs/ui_previews")
 out.mkdir(parents=True, exist_ok=True)
@@ -39,11 +41,13 @@ STEPS = [
 def bar() -> CommandHUD:
     noop = lambda *a: None  # noqa: E731
     h = CommandHUD(FreefallConfig(), noop, noop, noop, noop, noop, noop)
+    h._history = ["Open Settings"]
     h.model_ready()
     return h
 
 
 def idle(h): pass
+def first_use(h): h._history = []; h._sync()
 def typing(h): h._input.setText("Turn on dark mode")
 def acting(h):
     h.set_state("acting", "Turn on dark mode")
@@ -56,7 +60,7 @@ def listening(h):
 def paused(h): acting(h); h.set_state("paused", "Paused while you use the mouse")
 def confirm(h):
     acting(h)
-    h.show_confirm(RiskAssessment(True, "outgoing", 'Enter sends in "Slack"', None, 'Type "Running 10 minutes late" + Enter'))
+    h.show_confirm(RiskAssessment(True, "outgoing", 'This sends a message in "Slack"', None, 'Type "Running 10 minutes late" + Enter'))
     h._approve.setEnabled(True)
 def done(h):
     acting(h); h.set_state("idle", "Dark mode is on")
@@ -70,19 +74,22 @@ def question(h):
 def looked_up(h):
     h.set_state("acting", "do I need an umbrella"); h.set_state("idle", "")
     h.update_mission({"status": "done", "outcome": "answered", "detail": "Probably. It's 61° and cloudy now, with a 70% chance of rain this afternoon. (from open-meteo.com)", "items": []})
+def starting(h): h._ready = False; h._say("Starting the model")
+def problem(h): h.notice("The model couldn't start. Close games or other apps that use the graphics card, then try again.", "Fix", lambda: None)
+def add_voice(h): h.notice("Voice needs a small download first.", "Add voice", lambda: None)
 def unsure(h):
     acting(h); h.set_state("idle", "")
     h.update_mission({"status": "done", "outcome": "reported", "detail": "Finished, but nothing on screen confirms it", "items": STEPS})
 
 
-STATES = [idle, typing, listening, acting, steps, paused, confirm, done, unsure, reply, question, looked_up]
+STATES = [idle, first_use, typing, listening, acting, steps, paused, confirm, done, unsure, reply, question, looked_up, starting, problem, add_voice]
 
 
 def grab(widget) -> QImage:
     img = QImage(widget.size() * 2, QImage.Format.Format_ARGB32_Premultiplied)
     img.setDevicePixelRatio(2)
     img.fill(Qt.GlobalColor.transparent)
-    widget.render(img, QPoint(), renderFlags=widget.RenderFlag.DrawChildren)
+    widget.render(img, QPoint(), renderFlags=widget.RenderFlag.DrawChildren | (widget.RenderFlag.DrawWindowBackground if isinstance(widget, SetupWindow) else widget.RenderFlag(0)))
     return img
 
 
@@ -128,6 +135,54 @@ for name, colors, back in (("dark", theme.DARK, "#5b6b7a"), ("light", theme.LIGH
     win.show()
     app.processEvents()
     grab(win).save(str(out / f"settings_{name}.png"))
+
+    CARD = setup.Gpu("NVIDIA GeForce RTX 4070 Ti", 12 * setup.GB, True, 621.47)
+    SMALL = setup.Gpu("NVIDIA GeForce RTX 2060", 6 * setup.GB, True, 460.0)
+    everything = setup.engine_items(True) + setup.model_items() + setup.voice_items()
+    setup.free_space = lambda folder: 212 * 10**9
+
+    def fetching(w):
+        w.phase = "fetch"
+        w._show("fetch", "work", "Getting Freefall ready", "You can keep using your PC. If you close this, it carries on from here next time.")
+        w._buttons("Pause", None)
+        w._show_progress(setup.Progress("the model", int(2.1e9), int(6.1e9), 540))
+
+    def tried(w):
+        w.show_ready()
+        w.tried("open"); w.tried("talk"); w.heard("Open Notepad and write a shopping list")
+
+    PHASES = [
+        lambda w: w.show_start(everything, CARD),
+        lambda w: w.show_start(everything, SMALL),
+        fetching,
+        lambda w: w.show_loading(),
+        lambda w: w.show_problem("The connection was lost. Check your internet, then try again. What arrived so far is kept.", None),
+        lambda w: w.show_start(setup.voice_items(), CARD, only_voice=True),
+        lambda w: w.show_ready(),
+        tried,
+    ]
+    shots = []
+    for fn in PHASES:
+        w = SetupWindow(on_ready_to_load=noop, on_done=noop, on_quit=noop)
+        w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        fn(w)
+        w.show()
+        app.processEvents()
+        shots.append(grab(w))
+        w.phase = "closed"
+        w.hide()
+    rows = [shots[i:i + 3] for i in range(0, len(shots), 3)]
+    sheet = QImage((480 + 24) * 3 * 2 + 48, sum(max(s.height() for s in r) + 48 for r in rows) + 48, QImage.Format.Format_RGB32)
+    sheet.setDevicePixelRatio(2)
+    sheet.fill(QColor(back))
+    p = QPainter(sheet)
+    y = 24
+    for r in rows:
+        for i, s in enumerate(r):
+            p.drawImage(QPointF(24 + i * 504, y), s)
+        y += max(s.height() // 2 for s in r) + 24
+    p.end()
+    sheet.save(str(out / f"setup_{name}.png"))
 
     ov = VisualOverlay(FreefallConfig().ui)
     d = ov.displays[0]

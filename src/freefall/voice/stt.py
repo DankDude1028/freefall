@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import subprocess
 import threading
 import time
@@ -9,6 +11,15 @@ import time
 import numpy as np
 
 from freefall.config import VoiceConfig
+from freefall.setup import voice_folder
+
+
+def voice_on_disk(cfg: VoiceConfig) -> bool:
+    """Is the speech model here already, ours or one another app downloaded?"""
+    if cfg.whisper_model != "base.en":
+        return True  # a choice made in config.yaml: faster-whisper fetches it by itself
+    hub = Path(os.environ.get("HF_HUB_CACHE") or Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub")
+    return bool(voice_folder()) or any(hub.glob("models--Systran--faster-whisper-base.en/snapshots/*/model.bin"))
 
 
 def _free_vram_mb() -> int:
@@ -34,6 +45,10 @@ class LocalSTT:
         self._model = None
         self._device_used = "cpu"
         self._load_error: str | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self._model is not None
 
     @property
     def device_used(self) -> str:
@@ -63,13 +78,17 @@ class LocalSTT:
         with self._lock:
             if self._model is not None:
                 return True, f"Whisper ({self._cfg.whisper_model}) ready on {self._device_used}"
+            if not voice_on_disk(self._cfg):
+                return False, "The speech model isn't on this PC yet"
+            own = voice_folder() if self._cfg.whisper_model == "base.en" else None
+            name = str(own) if own else self._cfg.whisper_model
             try:
                 from faster_whisper import WhisperModel  # type: ignore
 
                 dev, ctype = self._pick_device()
                 try:
                     self._model = WhisperModel(
-                        self._cfg.whisper_model,
+                        name,
                         device=dev,
                         compute_type=ctype,
                         cpu_threads=6,
@@ -78,7 +97,7 @@ class LocalSTT:
                 except Exception:
                     # Fallback gracefully to CPU int8 if CUDA libraries aren't on PATH
                     self._model = WhisperModel(
-                        self._cfg.whisper_model,
+                        name,
                         device="cpu",
                         compute_type="int8",
                         cpu_threads=6,

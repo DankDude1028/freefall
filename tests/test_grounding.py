@@ -106,7 +106,7 @@ def test_ui_only_surface_preserves_source_labels():
 
 def test_ptt_limit_cannot_auto_submit():
     final, status = Mock(), Mock()
-    voice = VoicePipeline(VoiceConfig(), final, on_status=status)
+    voice = VoicePipeline(VoiceConfig(), final, on_problem=status)
     voice._running = True
     voice._ptt_recording = True
     voice._ptt_chunks = [np.ones(480)] * 600

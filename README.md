@@ -2,7 +2,19 @@
 
 Say it or type it, and it happens on your PC. Freefall works the way OpenAI's Skydive does, but the model runs on your own graphics card, so your screen stays on the machine and the first action starts in about a tenth of a second.
 
-Built for Gemma 4 E4B through `llama-server` on an RTX 4070 Ti (12 GB).
+## Installing it
+
+You need Windows 10 or 11, a graphics card with 8 GB or more, and about 9 GB of free space. A smaller card works, more slowly. Nothing else has to be installed first.
+
+1. Unzip `Freefall-0.1.0.zip` and open **Install Freefall**. It needs no administrator rights. Windows may warn that the file is from an unknown publisher, because Freefall isn't signed yet: choose More info, then Run anyway.
+2. Freefall opens and shows what it needs to download, usually 6.1 GB. Press Download. You can pause it, or close it and carry on later.
+3. Try the three keys it shows you. That's all.
+
+If LM Studio already has Gemma 4 E4B, Freefall uses that copy and downloads only what is missing. Its own files live in `%USERPROFILE%\.freefall`. To remove it, use Installed apps in Windows Settings.
+
+To make the zip: `uv run python scripts/package.py`. It leaves out research and test files, and stops if a file holds a personal email address or folder path. To run from this folder instead, open `Freefall.lnk`.
+
+Built for Gemma 4 E4B through `llama-server`, and tuned on an RTX 4070 Ti (12 GB).
 
 ## Using it
 

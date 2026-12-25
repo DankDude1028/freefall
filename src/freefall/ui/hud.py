@@ -194,11 +194,15 @@ class CommandHUD(QWidget):
         self._text.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self._continue = QPushButton("Continue", objectName="quiet")
         self._continue.clicked.connect(self._resume)
+        self._fix = QPushButton(objectName="quiet")
+        self._fix.clicked.connect(lambda: (self._clear_notice(), self._fix_do()))
+        self._fix_do: Callable[[], None] = lambda: None
         self._more = self._tool("down", "Show steps", self._toggle_steps)
         self._more.setFixedSize(24, 24)
         line.addWidget(self._text, 1)
         line.addWidget(self._continue)
-        line.addWidget(self._more, 0, Qt.AlignmentFlag.AlignTop)
+        line.addWidget(self._fix)
+        line.addWidget(self._more)
         root.addWidget(self._line)
 
         # What Freefall says to you. Bigger than status text, and you can select and copy it.
@@ -349,9 +353,11 @@ class CommandHUD(QWidget):
         self._go.setToolTip(go_tip)
         self._go.setAccessibleName(go_tip)
         self._input.setPlaceholderText(
-            "Your answer" if self._asking and not busy else "Listening" if self._listening and not busy else "Change or add something" if busy else "Ask Freefall"
+            "Your answer" if self._asking and not busy else "Listening" if self._listening and not busy else "Change or add something" if busy
+            else "Ask Freefall" if self._history else 'Try "what can you do?"'
         )
         self._continue.setVisible(self._state == "paused")
+        self._fix.setVisible(bool(self._fix.text()) and self._state == "idle")
         self._more.setVisible(bool(self._steps.items) and not self._confirm_open)
         self._more.setIcon(theme.icon("up" if self._show_steps else "down", c.muted))
         self._more.setToolTip("Hide steps" if self._show_steps else "Show steps")
@@ -365,6 +371,7 @@ class CommandHUD(QWidget):
 
     def _say(self, text: str, tone: str = "") -> None:
         self._fold.stop()
+        self._fix.setText("")
         text = " ".join(text.split())
         self._text.setText(text[:220] + ("…" if len(text) > 220 else ""))
         self._text.setStyleSheet(f"color: {getattr(self._c, tone)};" if tone else "")
@@ -408,7 +415,7 @@ class CommandHUD(QWidget):
             self._clear_reply()
             self._show_steps = False
             self._steps.set_items([])
-            self._say("")
+            self._say("" if self._ready else "Starting the model")
         elif self._state == "idle":
             self._fold.start(2000)
 
@@ -569,7 +576,7 @@ class CommandHUD(QWidget):
 
     def set_state(self, state: str, detail: str) -> None:
         was = self._state
-        self._state = {"override": "idle"}.get(state, state)
+        self._state = {"override": "idle", "loading": "idle"}.get(state, state)
         if state != "confirm":
             if self._confirm_open:
                 self._clear_reply()  # it was about the approval, which has now been answered
@@ -584,6 +591,9 @@ class CommandHUD(QWidget):
             self._say(detail)
         elif state == "paused":
             self._say(detail, "warn")
+        elif state == "loading":  # switching models: nothing to stop, so no stop button
+            self._ready = False
+            self._say(detail)
         elif state == "idle":
             self._say(detail)
             if detail:
@@ -629,7 +639,9 @@ class CommandHUD(QWidget):
             return
         self._clear_reply()
         if outcome == "verified" and evidence:
-            self._say(f"{detail.rstrip('.')}. {'. '.join(evidence[:2])}")
+            said = "".join(ch for ch in detail.lower() if ch.isalnum())
+            fresh = [e for e in evidence[:2] if "".join(ch for ch in e.lower() if ch.isalnum()) not in said]
+            self._say(". ".join([detail.rstrip("."), *fresh]))
         elif outcome in ("failed", "blocked", "step_limit"):
             self._say(detail, "warn")
         else:
@@ -638,9 +650,31 @@ class CommandHUD(QWidget):
         if outcome in ("verified", "input_sent", "interrupted", "denied"):
             self._fold.start(7000)
 
-    def notice(self, text: str) -> None:
-        if self._state == "idle":
-            self._say(text, "warn")
+    def notice(self, text: str, fix: str = "", do: Callable[[], None] | None = None) -> None:
+        """Something needs the person. `fix` is the label of a button that sorts it out."""
+        if self._state != "idle":
+            return
+        self._clear_reply()
+        self._say(text, "warn")
+        if fix and do:
+            self._fix.setText(fix)
+            self._fix_do = do
+            self._sync()
+        else:
+            self._fold.start(9000)
+        if not self.isVisible():
+            self.show()
+
+    def _clear_notice(self) -> None:
+        self._say("")
+
+    def model_starting(self) -> None:
+        self._ready = False
+        self._say("Starting the model")
+
+    def fill(self, text: str) -> None:
+        """Put words in the field for the person to send or change."""
+        self._input.setText(text)
 
     def show_confirm(self, risk: RiskAssessment) -> None:
         self._state = "confirm"
