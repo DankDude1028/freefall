@@ -16,16 +16,18 @@ import re
 import threading
 from typing import Any
 
-# Hard safety blocker: if the partial utterance mentions any mutating/risky verb, pause speculation
+# Hard safety blocker: if the partial utterance mentions any mutating/risky verb, negation,
+# hypothetical, or mid-speech self-correction, pause speculation until final transcript.
 _UNSAFE_SPEC_RE = re.compile(
     r"\b(delete|remove|wipe|erase|pay|buy|purchase|checkout|send|post|publish|tweet|"
-    r"close|quit|exit|shut\s*down|restart|kill|cancel|never\s*mind|stop|abort|forget it)\b",
+    r"close|quit|exit|shut\s*down|restart|kill|cancel|never\s*mind|stop|abort|forget it|"
+    r"don'?t|do\s+not|never|actually|wait\s+no|instead|if\s+i|if\s+we|should\s+i|would\s+you)\b",
     re.IGNORECASE,
 )
 
-# Clause boundary markers showing the user finished naming the app/site and moved on
-_CLAUSE_BOUNDARY_RE = re.compile(
-    r"(?:,|\band\b|\bthen\b|\bgo\s+to\b|\bplay\b|\bsearch\b|\bfind\b|\bcheck\b|\bshow\b|\bwatch\b|\blook\b|\btype\b)",
+# Immediate clause boundary right after the matched app/site name
+_IMMEDIATE_BOUNDARY_RE = re.compile(
+    r"^\s*(?:,|\band\b|\bthen\b|\bgo\s+to\b|\bplay\b|\bsearch\b|\bfind\b|\bcheck\b|\bshow\b|\bwatch\b|\blook\b|\btype\b)",
     re.IGNORECASE,
 )
 
@@ -41,6 +43,7 @@ KNOWN_APPS: dict[str, str] = {
     "spotify": "spotify",
     "discord": "discord",
     "slack": "slack",
+    "claude": "claude",
     "vs code": "vscode",
     "visual studio code": "vscode",
     "file explorer": "explorer",
@@ -126,22 +129,13 @@ class SpeculativeClauseDispatcher:
                 self._executed_notes.append(note)
 
     def feed_partial(self, partial_text: str) -> list[dict[str, Any]]:
-        """Inspect a partial live transcript and return any newly ready safe Tier-0 actions."""
+        """Inspect a partial live transcript and return newly ready safe Tier-0 actions in spoken order."""
         text = (partial_text or "").strip()
         if len(text) < 8 or _UNSAFE_SPEC_RE.search(text):
             return []
 
-        candidates: list[tuple[str, dict[str, Any], bool]] = []
-
-        # Detect preferred browser if named in the partial utterance ("open Google Chrome, go to YouTube...")
-        low_text = text.lower()
-        prefer_browser = ""
-        if "chrome" in low_text:
-            prefer_browser = "chrome"
-        elif "edge" in low_text:
-            prefer_browser = "edge"
-        elif "firefox" in low_text:
-            prefer_browser = "firefox"
+        # Collect candidates in spoken order: (char_pos, key, action, has_immediate_boundary)
+        raw_candidates: list[tuple[int, str, dict[str, Any], bool]] = []
 
         # 1. Safe open_url (check before generic open_app when a site like "open YouTube" is named)
         for m in _OPEN_SITE_RE.finditer(text):
@@ -150,40 +144,56 @@ class SpeculativeClauseDispatcher:
             # Never hijack "open Google Chrome" as "open google.com"
             if site_key == "google" and re.match(r"^\s*(?:chrome|maps|docs|sheets|slides|drive|calendar|meet)\b", tail, re.I):
                 continue
-            has_boundary = bool(_CLAUSE_BOUNDARY_RE.search(tail))
+            has_boundary = bool(_IMMEDIATE_BOUNDARY_RE.search(tail))
             url = KNOWN_SITES[site_key]
             act: dict[str, Any] = {"op": "open_url", "url": url}
-            if prefer_browser:
-                act["prefer_browser"] = prefer_browser
-            candidates.append((f"open_url:{url}", act, has_boundary))
+            # Associate preferred browser only from text spoken BEFORE this site mention
+            prefix_low = text[:m.start()].lower()
+            for b_key in ("chrome", "edge", "firefox"):
+                if b_key in prefix_low:
+                    act["prefer_browser"] = b_key
+                    break
+            raw_candidates.append((m.start(), f"open_url:{url}", act, has_boundary))
 
         # 2. Safe open_app (e.g. "open Google Chrome and go to YouTube...")
         for m in _OPEN_APP_RE.finditer(text):
             app_key = m.group(1).lower()
             tail = text[m.end():]
-            has_boundary = bool(_CLAUSE_BOUNDARY_RE.search(tail))
+            has_boundary = bool(_IMMEDIATE_BOUNDARY_RE.search(tail))
             canonical = KNOWN_APPS[app_key]
-            # If the user already named a web URL right after "open Chrome and go to YouTube",
-            # skip opening a blank Chrome window if open_url is already firing in the same turn.
-            if canonical in ("chrome", "edge", "firefox") and any(c[0].startswith("open_url:") for c in candidates):
+            # If a web URL is already ready in the SAME partial frame after naming Chrome/Edge/Firefox,
+            # open_url(prefer_browser=...) launches the browser directly on the target URL without a blank tab!
+            if canonical in ("chrome", "edge", "firefox") and any(c[1].startswith("open_url:") for c in raw_candidates):
                 continue
-            candidates.append((f"open_app:{canonical}", {"op": "open_app", "name": canonical}, has_boundary))
+            # Browsers ("open Google Chrome, ...") are almost always followed within 400ms by "go to <site>".
+            # Require 2 stable partial frames before launching a bare browser window so "open Chrome, go to YouTube"
+            # fires ONE direct open_url(..., prefer_browser="chrome") without a blank startup window stealing focus!
+            if canonical in ("chrome", "edge", "firefox"):
+                has_boundary = False
+            raw_candidates.append((m.start(), f"open_app:{canonical}", {"op": "open_app", "name": canonical}, has_boundary))
 
         # 3. Safe focus_window
         for m in _FOCUS_APP_RE.finditer(text):
             app_key = m.group(1).lower()
             tail = text[m.end():]
-            has_boundary = bool(_CLAUSE_BOUNDARY_RE.search(tail))
+            has_boundary = bool(_IMMEDIATE_BOUNDARY_RE.search(tail))
             canonical = KNOWN_APPS[app_key]
-            candidates.append((f"focus_window:{canonical}", {"op": "focus_window", "query": canonical}, has_boundary))
+            raw_candidates.append((m.start(), f"focus_window:{canonical}", {"op": "focus_window", "query": canonical}, has_boundary))
+
+        raw_candidates.sort(key=lambda item: item[0])
+        present_keys = {key for _, key, _, _ in raw_candidates}
 
         ready: list[dict[str, Any]] = []
         with self._lock:
-            for key, action, has_boundary in candidates:
+            # Consecutive stability: reset streak for any key that disappeared from the latest partial
+            for k in list(self._seen_counts.keys()):
+                if k not in present_keys:
+                    self._seen_counts.pop(k, None)
+            for _, key, action, has_boundary in raw_candidates:
                 if key in self._fired_keys:
                     continue
                 self._seen_counts[key] = self._seen_counts.get(key, 0) + 1
-                # Fire immediately if a clear clause boundary followed ("open Chrome AND ..."),
+                # Fire immediately if a clear immediate clause boundary followed ("open Chrome,"),
                 # or after 2 consecutive stable preview frames (~560ms)
                 if has_boundary or self._seen_counts[key] >= 2:
                     self._fired_keys.add(key)

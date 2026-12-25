@@ -111,6 +111,7 @@ def main() -> int:
     from freefall.ui.overlay import VisualOverlay
     from freefall.ui.signals import UISignals
     from freefall.voice.audio import VoicePipeline
+    from freefall.voice.cues import SpatialSoundCues
     from freefall.voice.tts import LocalTTS
 
     cfg = load_config(args.config)
@@ -142,19 +143,23 @@ def main() -> int:
     controller_holder: list[AgentController] = []
     voice_holder: list[VoicePipeline] = []
     tts = LocalTTS(enabled=cfg.voice.tts_enabled, rate=cfg.voice.tts_rate)
+    cues = SpatialSoundCues(enabled=cfg.voice.sound_cues_enabled)
 
     def _on_override(reason: str) -> None:
         tts.stop_speaking()
+        cues.play("override")
         if controller_holder:
             controller_holder[0].abort(f"Human override: {reason}")
 
     def _on_kill(reason: str) -> None:
         tts.stop_speaking()
+        cues.play("override")
         if controller_holder:
             controller_holder[0].abort(f"Kill switch: {reason}")
 
     def _on_ptt_down() -> None:
         tts.stop_speaking()
+        cues.play("ptt")
         if voice_holder:
             voice_holder[0].ptt_press()
 
@@ -184,6 +189,8 @@ def main() -> int:
         on_confirm_needed=signals.confirm_needed.emit,
         on_model_ready=signals.model_ready.emit,
         on_speak=tts.speak,
+        on_mission=signals.mission_event.emit,
+        on_spec_pill=signals.spec_pill_event.emit,
     )
 
     controller = AgentController(
@@ -228,15 +235,18 @@ def main() -> int:
         on_speed_change=controller.set_speed_preset,
         on_voice_mode_toggle=voice.toggle_mode,
         on_tts_toggle=tts.toggle,
+        on_cues_toggle=cues.toggle,
         on_planner_toggle=_cycle_planner_mode,
         memory=controller.memory,
     )
+    hud.set_local_models(controller.llm_client.list_local_models_metadata())
 
     # Wire cross-thread signals into Qt main thread
     signals.state_changed.connect(lambda st, det: (overlay.set_state(st), hud.set_state(st, det)))
     signals.log_event.connect(
         lambda kind, msg: (
             hud.append_log(kind, msg),
+            cues.play("done") if kind == "done" else None,
             overlay.set_subtitle("FREEFALL", msg, 3.0) if kind in ("say", "done", "ask", "warn") else None,
         )
     )
@@ -247,9 +257,26 @@ def main() -> int:
     signals.annotation_event.connect(overlay.add_annotation)
     signals.subtitle_event.connect(overlay.set_subtitle)
     signals.telemetry_event.connect(hud.update_telemetry)
-    signals.confirm_needed.connect(hud.show_confirm)
-    signals.model_ready.connect(hud.set_model_info)
-    signals.models_listed.connect(hud.set_model_list)
+    signals.confirm_needed.connect(lambda risk: (cues.play("confirm"), hud.show_confirm(risk)))
+    signals.model_ready.connect(
+        lambda info: (
+            hud.set_model_info(info),
+            hud.set_local_models(controller.llm_client.list_local_models_metadata(), info.id),
+        )
+    )
+    signals.models_listed.connect(
+        lambda mods, act: (
+            hud.set_model_list(mods, act),
+            hud.set_local_models(controller.llm_client.list_local_models_metadata(), act),
+        )
+    )
+    signals.mission_event.connect(hud.update_mission)
+    signals.spec_pill_event.connect(
+        lambda pid, lbl, st, ms: (
+            cues.play("spec") if st == "verified" else None,
+            hud.upsert_spec_pill(pid, lbl, st, ms),
+        )
+    )
     signals.voice_spectrum.connect(
         lambda lvl, bands, talking: (
             hud.push_voice_spectrum(lvl, bands, talking),
@@ -258,6 +285,7 @@ def main() -> int:
     )
     signals.voice_listening.connect(
         lambda active: (
+            cues.set_mic_active(active),
             overlay.set_state("listening" if active else ("acting" if controller.is_running else "idle")),
             hud.set_state("listening", "Listening… speak naturally") if active else hud.finish_voice_preview(),
         )

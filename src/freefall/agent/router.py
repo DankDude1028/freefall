@@ -11,8 +11,8 @@ from freefall.capture.uia import UIAExtractor, UISnapshot
 from freefall.config import FreefallConfig
 
 VISUAL_INTENT_RE = re.compile(
-    r"\b(look|see|what'?s on|what is on|screen|circle|highlight|annotate|point to|"
-    r"red|blue|green|yellow|color|icon|image|photo|picture|chart|graph|diagram|video|youtube|thumbnail|watch|canvas|draw)\b",
+    r"\b(look\s+at|what'?s\s+on|what\s+is\s+on|screen|circle|highlight|annotate|point\s+to|"
+    r"red|blue|green|yellow|color|icon|image|photo|picture|chart|graph|diagram|thumbnail|canvas|draw)\b",
     re.IGNORECASE,
 )
 

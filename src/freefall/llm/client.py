@@ -14,7 +14,8 @@ from typing import Any, AsyncIterator
 import httpx
 
 from freefall.config import LLMConfig
-from freefall.llm.launcher import ManagedBackend
+from freefall.llm.constraints import FREEFALL_ACTION_GBNF, should_use_grammar
+from freefall.llm.launcher import ManagedBackend, list_local_gguf_models
 from freefall.llm.parser import IncrementalActionParser
 
 VISION_MODEL_HINTS = (
@@ -94,6 +95,7 @@ class LocalLLMClient:
         )
         self._active_model: ModelInfo | None = None
         self._supports_extra_kwargs: bool = True
+        self._supports_grammar: bool = True
         self._vision_rejected_by_server: bool = False
         self._v0_meta: dict[str, dict[str, Any]] = {}
         self._managed_backend = ManagedBackend(port=8080, ctx_size=cfg.llama_ctx_size)
@@ -326,6 +328,45 @@ class LocalLLMClient:
         except Exception:
             pass
 
+    def list_local_models_metadata(self) -> list[dict[str, Any]]:
+        """Return verified local GGUF models on disk with size/vision/MTP capabilities."""
+        return list_local_gguf_models()
+
+    async def hot_swap_local_model(self, model_hint: str) -> ModelInfo:
+        """Transactionally stop managed llama-server, boot requested GGUF, and probe live capabilities."""
+        self._cfg.model = model_hint
+        self._vision_rejected_by_server = False
+        self._supports_grammar = True
+        self._managed_backend.stop()
+        # Ensure any orphan llama-server on :8080 releases VRAM before reloading
+        await asyncio.to_thread(
+            subprocess.run,
+            ["taskkill", "/IM", "llama-server.exe", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        await asyncio.sleep(0.8)
+        ok, msg = await asyncio.to_thread(
+            self._managed_backend.start_llama_server,
+            model_hint,
+            40.0,
+            True,
+            self._cfg.image_max_tokens,
+        )
+        if not ok:
+            raise RuntimeError(f"Failed to load model '{model_hint}': {msg}")
+        self._cfg.base_url = self._managed_backend.base_url
+        models = await self.list_models()
+        chosen = models[0] if models else model_hint
+        self._active_model = ModelInfo(
+            id=chosen,
+            vision_capable=self._detect_vision_capability(chosen),
+            server_url=self._cfg.base_url,
+            loaded=True,
+        )
+        return self._active_model
+
     def set_model(self, model_id: str) -> ModelInfo:
         self._cfg.model = model_id
         self._vision_rejected_by_server = False
@@ -375,6 +416,8 @@ class LocalLLMClient:
         }
         if self._cfg.disable_thinking and self._supports_extra_kwargs:
             payload["reasoning_effort"] = "none"
+        if self._supports_grammar and should_use_grammar(self._active_model.id, self._cfg.constrained_grammar):
+            payload["grammar"] = FREEFALL_ACTION_GBNF
 
         url = self._cfg.base_url.rstrip("/") + "/chat/completions"
         t0 = time.perf_counter()
@@ -431,14 +474,22 @@ class LocalLLMClient:
         except _BadRequestError as exc:
             err_low = str(exc).lower()
             retry_body = dict(payload)
-            if "reasoning_effort" in err_low or "chat_template_kwargs" in err_low or "thinking" in err_low or "unknown" in err_low:
+            if "grammar" in err_low:
+                self._supports_grammar = False
+                retry_body.pop("grammar", None)
+            elif "reasoning_effort" in err_low or "chat_template_kwargs" in err_low or "thinking" in err_low or "unknown" in err_low:
                 self._supports_extra_kwargs = False
                 retry_body.pop("reasoning_effort", None)
+                retry_body.pop("grammar", None)
             elif use_image and any(k in err_low for k in ("image", "vision", "mmproj", "multimodal", "content")):
                 self._vision_rejected_by_server = True
+                fallback_prompt = user_prompt.replace(
+                    "SCREENSHOT: Attached (prefer #id from ELEMENTS; batch canvas tool + target [region] clicks together when both are visible; use normalized 0..1000 x,y or zoom only if no #id matches).",
+                    "MODE: UIA+OS Fast Mode (no vision encoder loaded; use #id, hotkeys, open_app, open_url, focus_window).",
+                )
                 retry_body["messages"] = [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
+                    {"role": "user", "content": fallback_prompt},
                 ]
                 if metrics is not None:
                     metrics.vision_used = False

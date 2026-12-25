@@ -48,6 +48,9 @@ from freefall.agent.memory import UserMemory
 from freefall.agent.safety import RiskAssessment
 from freefall.config import FreefallConfig
 from freefall.llm.client import ModelInfo
+from freefall.ui.mission_drawer import MissionChecklistDrawer
+from freefall.ui.runtime_panel import RuntimeModelPopover
+from freefall.ui.speech_pills import SpeculativeSpeechPillBar
 from freefall.win32_utils import (
     focus_window_by_hwnd,
     get_foreground_window_info,
@@ -477,6 +480,7 @@ class CommandHUD(QWidget):
         on_speed_change: Callable[[str], None],
         on_voice_mode_toggle: Callable[[], str],
         on_tts_toggle: Callable[[], bool] | None = None,
+        on_cues_toggle: Callable[[], bool] | None = None,
         on_planner_toggle: Callable[[], str] | None = None,
         memory: UserMemory | None = None,
     ) -> None:
@@ -495,8 +499,12 @@ class CommandHUD(QWidget):
         self._on_speed_change = on_speed_change
         self._on_voice_mode_toggle = on_voice_mode_toggle
         self._on_tts_toggle = on_tts_toggle
+        self._on_cues_toggle = on_cues_toggle
         self._on_planner_toggle = on_planner_toggle
         self._memory = memory
+        self._mission_pinned = False
+        self._local_models_meta: list[dict] = []
+        self._active_model_id: str = ""
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._drag_offset: QPoint | None = None
@@ -549,15 +557,25 @@ class CommandHUD(QWidget):
         self._status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
         top.addWidget(self._status_lbl, stretch=1)
 
-        self._telemetry_lbl = QLabel("E4B · MTP · READY")
-        self._telemetry_lbl.setObjectName("TelemetryBadge")
-        self._telemetry_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        top.addWidget(self._telemetry_lbl)
+        self._telemetry_btn = QPushButton("E4B · MTP · READY")
+        self._telemetry_btn.setObjectName("TelemetryBadge")
+        self._telemetry_btn.setStyleSheet(
+            "QPushButton#TelemetryBadge { background: rgba(16, 185, 129, 0.14); "
+            "border: 1px solid rgba(52, 211, 153, 0.42); border-radius: 10px; "
+            "color: #6ee7b7; font-family: 'Cascadia Mono', 'Consolas', monospace; "
+            "font-size: 10px; font-weight: 700; padding: 3px 10px; } "
+            "QPushButton#TelemetryBadge:hover { background: rgba(16, 185, 129, 0.28); border-color: #34d399; }"
+        )
+        self._telemetry_btn.setToolTip("Open Local Runtime Model Switcher & Latency Waterfall")
+        self._telemetry_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._telemetry_btn.clicked.connect(self._toggle_runtime_popover)
+        self._telemetry_lbl = self._telemetry_btn
+        top.addWidget(self._telemetry_btn)
 
         self._speed_combo = QComboBox()
         self._speed_combo.addItems(["fast", "turbo", "careful"])
         self._speed_combo.setCurrentText(self._cfg.speed.preset)
-        self._speed_combo.setFixedWidth(74)
+        self._speed_combo.setFixedWidth(72)
         self._speed_combo.currentTextChanged.connect(self._on_speed_change)
         top.addWidget(self._speed_combo)
 
@@ -565,49 +583,66 @@ class CommandHUD(QWidget):
         self._plan_btn.setObjectName("MicBtn")
         self._plan_btn.setProperty("active", self._cfg.planner.mode == "always")
         self._plan_btn.setToolTip("Cycle adaptive 1-shot Planner mode: Auto / On / Off")
-        self._plan_btn.setFixedWidth(68)
+        self._plan_btn.setFixedWidth(64)
         self._plan_btn.clicked.connect(self._toggle_planner_mode)
         top.addWidget(self._plan_btn)
 
         self._model_combo = QComboBox()
-        self._model_combo.setMinimumWidth(145)
-        self._model_combo.setMaximumWidth(210)
+        self._voice_chip_gen = 0
+        self._model_combo.setMinimumWidth(138)
+        self._model_combo.setMaximumWidth(190)
         self._model_combo.addItem("gemma-4-E4B-it")
         self._model_combo.currentTextChanged.connect(self._handle_model_changed)
         top.addWidget(self._model_combo)
 
         self._refresh_btn = QPushButton("↻")
         self._refresh_btn.setToolTip("Refresh local models")
-        self._refresh_btn.setFixedWidth(30)
+        self._refresh_btn.setFixedWidth(28)
         self._refresh_btn.clicked.connect(self._on_refresh_models)
         top.addWidget(self._refresh_btn)
 
+        self._mission_btn = QPushButton("Mission")
+        self._mission_btn.setToolTip("Toggle live Mission Checklist & Operational Thought-Stream drawer")
+        self._mission_btn.setFixedWidth(64)
+        self._mission_btn.clicked.connect(self._toggle_mission_drawer)
+        top.addWidget(self._mission_btn)
+
         self._compact_btn = QPushButton("Pill")
         self._compact_btn.setToolTip("Toggle sleek Voice-Island compact mode")
-        self._compact_btn.setFixedWidth(48)
+        self._compact_btn.setFixedWidth(44)
         self._compact_btn.clicked.connect(self._toggle_compact)
         top.addWidget(self._compact_btn)
 
         self._log_toggle_btn = QPushButton("Log")
-        self._log_toggle_btn.setFixedWidth(46)
+        self._log_toggle_btn.setFixedWidth(44)
         self._log_toggle_btn.clicked.connect(self._toggle_log)
         top.addWidget(self._log_toggle_btn)
 
         hide_btn = QPushButton("—")
         hide_btn.setToolTip("Hide HUD (Alt+Space to summon)")
-        hide_btn.setFixedWidth(30)
+        hide_btn.setFixedWidth(28)
         hide_btn.clicked.connect(self.hide)
         top.addWidget(hide_btn)
 
         layout.addLayout(top)
 
-        # Row 2: Live Voice Speech Bubble (real-time partial transcript + Whisper latency)
-        self._voice_chip = QLabel("")
-        self._voice_chip.setObjectName("VoiceChip")
-        self._voice_chip.setTextFormat(Qt.TextFormat.PlainText)
-        self._voice_chip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._voice_chip.setVisible(False)
-        layout.addWidget(self._voice_chip)
+        # Row 2: Live Karaoke Speculative Speech Pill Rail (with -X.XXs AHEAD badge)
+        self._speech_pills = SpeculativeSpeechPillBar(self)
+        layout.addWidget(self._speech_pills)
+
+        # Row 2b: Collapsible Glassmorphic Mission Checklist & Operational Micro-Display
+        self._mission_drawer = MissionChecklistDrawer(
+            on_steer_click=self._focus_steer_input,
+            parent=self,
+        )
+        layout.addWidget(self._mission_drawer)
+
+        # Floating Transactional Local Model Switcher & Latency Waterfall Popover
+        self._runtime_popover = RuntimeModelPopover(
+            on_select_model=self._on_model_select,
+            on_refresh=self._on_refresh_models,
+            parent=None,
+        )
 
         # Row 3: Inline Safety Confirmation Gate Banner with Animated Countdown
         self._confirm_frame = QFrame()
@@ -662,9 +697,17 @@ class CommandHUD(QWidget):
         self._tts_btn.setObjectName("MicBtn")
         self._tts_btn.setProperty("active", self._cfg.voice.tts_enabled)
         self._tts_btn.setToolTip("Toggle local spoken replies (auto-mutes on barge-in)")
-        self._tts_btn.setFixedWidth(56)
+        self._tts_btn.setFixedWidth(52)
         self._tts_btn.clicked.connect(self._toggle_tts)
         cmd_row.addWidget(self._tts_btn)
+
+        self._sfx_btn = QPushButton("SFX" if self._cfg.voice.sound_cues_enabled else "QUIET")
+        self._sfx_btn.setObjectName("MicBtn")
+        self._sfx_btn.setProperty("active", self._cfg.voice.sound_cues_enabled)
+        self._sfx_btn.setToolTip("Toggle subtle spatial audio micro-cues")
+        self._sfx_btn.setFixedWidth(50)
+        self._sfx_btn.clicked.connect(self._toggle_cues)
+        cmd_row.addWidget(self._sfx_btn)
 
         self._input = QLineEdit()
         self._input.setObjectName("CmdInput")
@@ -696,7 +739,7 @@ class CommandHUD(QWidget):
         self._log_box.setVisible(False)
         layout.addWidget(self._log_box)
 
-        self.setFixedWidth(1010)
+        self.setFixedWidth(1060)
         self.adjustSize()
 
     def _animate(self) -> None:
@@ -704,6 +747,7 @@ class CommandHUD(QWidget):
         dt = min(0.05, now - self._last_tick)
         self._last_tick = now
         self._voice_bar.tick()
+        self._speech_pills.tick()
         self._orb.update()
         self._root.advance(dt)
         # Track the last non-Freefall foreground window (~5 Hz) so typing in HUD restores focus cleanly on Enter
@@ -855,8 +899,12 @@ class CommandHUD(QWidget):
         self._plan_btn.setVisible(show_full)
         self._model_combo.setVisible(show_full)
         self._refresh_btn.setVisible(show_full)
+        self._mission_btn.setVisible(show_full)
+        self._sfx_btn.setVisible(show_full)
         if self._compact_mode:
             self._log_box.setVisible(False)
+            self._mission_drawer.setVisible(False)
+            self._runtime_popover.hide()
             self._status_lbl.setVisible(False)
             self._voice_bar.setMinimumWidth(260)
             self.setFixedWidth(590)
@@ -864,7 +912,7 @@ class CommandHUD(QWidget):
         else:
             self._status_lbl.setVisible(True)
             self._voice_bar.setMinimumWidth(164)
-            self.setFixedWidth(1010)
+            self.setFixedWidth(1060)
             self._compact_btn.setText("Pill")
         self._position_bottom_center()
 
@@ -883,6 +931,44 @@ class CommandHUD(QWidget):
         self._mic_btn.style().unpolish(self._mic_btn)
         self._mic_btn.style().polish(self._mic_btn)
 
+    def _toggle_cues(self) -> None:
+        if not self._on_cues_toggle:
+            return
+        on = self._on_cues_toggle()
+        self._sfx_btn.setText("SFX" if on else "QUIET")
+        self._sfx_btn.setProperty("active", on)
+        self._sfx_btn.style().unpolish(self._sfx_btn)
+        self._sfx_btn.style().polish(self._sfx_btn)
+
+    def _toggle_mission_drawer(self) -> None:
+        if self._compact_mode:
+            self._toggle_compact()
+        vis = not self._mission_drawer.isVisible()
+        self._mission_pinned = vis
+        self._mission_drawer.setVisible(vis)
+        self._fit_height()
+
+    def _focus_steer_input(self) -> None:
+        if self._compact_mode:
+            self._toggle_compact()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self._input.setFocus()
+
+    def _toggle_runtime_popover(self) -> None:
+        if self._runtime_popover.isVisible():
+            self._runtime_popover.hide()
+            return
+        if self._local_models_meta:
+            self._runtime_popover.set_models(self._local_models_meta, self._active_model_id)
+        self._runtime_popover.adjustSize()
+        gx = self.x() + self.width() - self._runtime_popover.width() - 24
+        gy = max(24, self.y() - self._runtime_popover.height() - 10)
+        self._runtime_popover.move(gx, gy)
+        self._runtime_popover.show()
+        self._runtime_popover.raise_()
+
     def _toggle_tts(self) -> None:
         if not self._on_tts_toggle:
             return
@@ -895,7 +981,8 @@ class CommandHUD(QWidget):
     def _handle_model_changed(self, text: str) -> None:
         if self._suppress_model_signal or not text or text.startswith("Connecting"):
             return
-        self._on_model_select(text)
+        model_id = self._model_combo.currentData() or text
+        self._on_model_select(str(model_id))
 
     def _resolve_confirm(self, approved: bool) -> None:
         self._confirm_visible = False
@@ -914,36 +1001,44 @@ class CommandHUD(QWidget):
         self._status_lbl.setText(trimmed)
 
         if state == "listening":
-            self._voice_chip.setText("🎙 Listening — speak naturally (release Ctrl+Space to fire)")
-            self._voice_chip.setVisible(True)
+            self._speech_pills.start_listening()
             self._fit_height()
-        elif state == "idle" and self._voice_chip.isVisible() and "Listening" in self._voice_chip.text():
-            self._voice_chip.setVisible(False)
+        elif state == "idle" and self._speech_pills.isVisible():
+            self._speech_pills.finish_without_transcript()
             self._fit_height()
 
-        if state != "confirm" and self._confirm_visible:
+        if state not in ("confirm", "listening") and self._confirm_visible:
             self._confirm_visible = False
             self._confirm_frame.setVisible(False)
             self._fit_height()
 
     def show_voice_preview(self, text: str) -> None:
-        if self._state == "listening":
-            self._voice_chip.setText("🎙 Listening · " + text[-65:] + "…")
+        self._speech_pills.set_preview(text)
+        self._fit_height()
+
+    def upsert_spec_pill(self, pill_id: str, label: str, state: str, latency_ms: float = 0.0) -> None:
+        self._speech_pills.upsert_pill(pill_id, label, state, latency_ms)
+        self._fit_height()
 
     def finish_voice_preview(self) -> None:
         if self._state == "listening":
             self.set_state("idle", "Ready")
 
     def show_voice_transcript(self, text: str, stt_ms: float) -> None:
-        self._voice_chip.setText(f'🎙 "{text}"  ·  {stt_ms:.0f} ms')
-        self._voice_chip.setVisible(True)
+        self._speech_pills.set_final_transcript(text, stt_ms)
         self._fit_height()
-        QTimer.singleShot(3800, self._hide_voice_chip_if_idle)
 
-    def _hide_voice_chip_if_idle(self) -> None:
-        if self._state != "listening":
-            self._voice_chip.setVisible(False)
+    def update_mission(self, payload: dict) -> None:
+        self._mission_drawer.update_mission(payload)
+        if not self._compact_mode and (payload.get("status") == "running" or self._mission_pinned or self._mission_drawer.isVisible()):
+            self._mission_drawer.setVisible(True)
             self._fit_height()
+
+    def set_local_models(self, models: list[dict], active_id: str = "") -> None:
+        self._local_models_meta = models
+        if active_id:
+            self._active_model_id = active_id
+        self._runtime_popover.set_models(models, self._active_model_id)
 
     def push_voice_spectrum(self, level: float, bands: list[float], talking: bool) -> None:
         self._voice_bar.push_spectrum(level, bands, talking)
@@ -972,9 +1067,6 @@ class CommandHUD(QWidget):
             f'<span style="color:#64748b">[{ts}]</span> '
             f'<span style="color:{col}">[{kind.upper()}]</span> {safe_msg}'
         )
-        if kind == "spec" and self._state == "listening":
-            self._voice_chip.setText(f"⚡ {message[:64]}")
-            self._voice_chip.setVisible(True)
         if kind in ("error", "ask", "done"):
             self._status_lbl.setText(message[:68] + ("…" if len(message) > 68 else ""))
 
@@ -982,6 +1074,7 @@ class CommandHUD(QWidget):
         tier_short = "UIA" if "UIA" in ev.tier else ("VISION" if "Vision" in ev.tier else "OS")
         lat = ev.reaction_ms or ev.ttfa_ms
         self._telemetry_lbl.setText(f"{tier_short} · {lat:.0f}ms · {ev.apm:.0f} APM")
+        self._runtime_popover.update_waterfall(ev)
 
     def show_confirm(self, risk: RiskAssessment) -> None:
         self._confirm_visible = True
@@ -997,6 +1090,7 @@ class CommandHUD(QWidget):
         self.activateWindow()
 
     def set_model_info(self, info: ModelInfo) -> None:
+        self._active_model_id = info.id
         self._suppress_model_signal = True
         try:
             short = info.id.split("\\")[-1].split("/")[-1]
@@ -1007,8 +1101,13 @@ class CommandHUD(QWidget):
                 self._model_combo.addItem(short, info.id)
                 idx = self._model_combo.findText(short)
             self._model_combo.setCurrentIndex(idx)
-            badge = "E4B · VISION" if "gemma" in short.lower() else ("VISION+UIA" if info.vision_capable else "UIA-FAST")
+            badge = (
+                "E4B · VISION" if ("gemma" in short.lower() and info.vision_capable)
+                else ("VISION+UIA" if info.vision_capable else "UIA-FAST")
+            )
             self._telemetry_lbl.setText(f"{badge} · READY")
+            if self._local_models_meta:
+                self._runtime_popover.set_models(self._local_models_meta, info.id)
         finally:
             self._suppress_model_signal = False
 

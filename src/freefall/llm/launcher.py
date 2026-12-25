@@ -120,6 +120,52 @@ def find_best_local_gguf(preferred_hint: str = "") -> tuple[Path, Path | None] |
     return chosen, mmproj
 
 
+def list_local_gguf_models(max_gb: float = 11.5) -> list[dict]:
+    """Enumerate all VRAM-viable local GGUF models with verified vision mmproj & MTP head metadata."""
+    models_root = Path.home() / ".lmstudio" / "models"
+    if not models_root.exists():
+        return []
+    entries: list[dict] = []
+    for p in models_root.rglob("*.gguf"):
+        low = p.name.lower()
+        if (
+            "mmproj" in low
+            or "embed" in low
+            or "00002-of-" in low
+            or low.startswith("mtp-")
+            or low.startswith("draft-")
+        ):
+            continue
+        size_gb = round(p.stat().st_size / (1024**3), 2)
+        if size_gb > max_gb:
+            continue
+        mmproj = _pick_best_mmproj(p.parent)
+        mtp = next((m for m in p.parent.glob("mtp-*.gguf")), None)
+        mm_gb = round(mmproj.stat().st_size / (1024**3), 2) if mmproj else 0.0
+        mtp_gb = round(mtp.stat().st_size / (1024**3), 2) if mtp else 0.0
+        entries.append(
+            {
+                "id": str(p),
+                "name": p.stem,
+                "hint": p.stem.lower(),
+                "size_gb": round(size_gb + mm_gb + mtp_gb, 2),
+                "has_vision": mmproj is not None,
+                "has_mtp": mtp is not None,
+                "mmproj_name": mmproj.name if mmproj else "",
+            }
+        )
+    # Sort preferred local VLMs first
+    def _rank(e: dict) -> tuple[int, float]:
+        n = e["name"].lower().replace("-", "").replace("_", "").replace(".", "")
+        for idx, k in enumerate(("gemma4e4b", "qwen354b", "qwen3vl8b", "qwen3vl4b", "bonsai")):
+            if k in n:
+                return (idx, e["size_gb"])
+        return (50, e["size_gb"])
+
+    entries.sort(key=_rank)
+    return entries
+
+
 def find_strata_cli() -> Path | None:
     found = shutil.which("strata")
     if found:

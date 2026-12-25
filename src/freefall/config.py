@@ -23,6 +23,7 @@ class LLMConfig(BaseModel):
     auto_start_backend: bool = True
     llama_ctx_size: int = 16384
     image_max_tokens: int = Field(default=640, ge=0, le=4096)
+    constrained_grammar: bool | None = None  # None=auto (on for Qwen3-VL, off for MTP models); True/False overrides
 
 
 class SpeedConfig(BaseModel):
@@ -64,6 +65,7 @@ class UIAConfig(BaseModel):
 class VoiceConfig(BaseModel):
     enabled: bool = True
     tts_enabled: bool = True
+    sound_cues_enabled: bool = True
     tts_rate: int = 2
     mode: Literal["ptt", "hands_free"] = "ptt"
     ptt_hotkey: str = "ctrl+space"

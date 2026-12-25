@@ -180,13 +180,19 @@ class VisualOverlay(QWidget):
         if not self._cfg.show_reticles:
             return
         now = time.perf_counter()
+        # Adaptive cadence: during high-APM bursts (<240ms between actions), tighten reticle lifetime
+        # and cap active reticles so visuals stay razor-sharp instead of stacking 8-deep.
+        recent_burst = bool(self._reticles and (now - self._reticles[-1].created_at) < 0.24)
+        dur_s = 0.22 if recent_burst else max(0.36, self._cfg.reticle_duration_ms / 1000.0)
+        if len(self._reticles) >= 3:
+            self._reticles = self._reticles[-2:]
         self._reticles.append(
             _ReticleItem(
                 x=x,
                 y=y,
                 label=label[:32],
                 created_at=now,
-                duration_s=max(0.42, self._cfg.reticle_duration_ms / 1000.0),
+                duration_s=dur_s,
             )
         )
         self._trail.append(_TrailPoint(x=x, y=y, created_at=now))
@@ -348,6 +354,9 @@ class VisualOverlay(QWidget):
                 my = (y0 + y1) / 2.0
                 dx, dy = x1 - x0, y1 - y0
                 dist = max(1.0, math.hypot(dx, dy))
+                # Suppress plasma trails across huge cross-monitor jumps so dual-monitor views stay clean
+                if dist > 1400.0:
+                    continue
                 bend = min(28.0, dist * 0.12)
                 ctrl = QPointF(mx - (dy / dist) * bend, my + (dx / dist) * bend)
 
@@ -433,53 +442,52 @@ class VisualOverlay(QWidget):
                 painter.setPen(QColor(241, 245, 249, int(255 * fade)))
                 painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, h.label)
 
-        # 4. Dual-Harmonic Click Shockwaves + Precision Crosshair Flash
+        # 4. Tactical Corner-Bracket Reticle Choreography (Acquire -> Snap -> Verify Fade)
         for r in self._reticles:
             rx, ry = self._to_local(r.x, r.y)
             prog = min(1.0, (now - r.created_at) / r.duration_s)
+            snap_t = min(1.0, prog / 0.35)
+            snap = _ease_out_back(snap_t, 1.35)
             ease = 1.0 - (1.0 - prog) ** 3
             fade = (1.0 - prog) ** 1.15
 
-            glow = QRadialGradient(rx, ry, 38.0)
-            g0 = QColor("#10b981")
-            g0.setAlpha(int(128 * fade))
+            # Soft radial acquisition glow
+            glow = QRadialGradient(rx, ry, 30.0)
+            g0 = QColor("#10b981" if prog > 0.45 else "#22d3ee")
+            g0.setAlpha(int(108 * fade))
             g1 = QColor("#06b6d4")
             g1.setAlpha(0)
             glow.setColorAt(0.0, g0)
             glow.setColorAt(1.0, g1)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(glow)
-            painter.drawEllipse(QPointF(rx, ry), 38.0, 38.0)
+            painter.drawEllipse(QPointF(rx, ry), 30.0, 30.0)
 
-            rad1 = 7.0 + 36.0 * ease
-            c1 = QColor("#2dd4bf")
-            c1.setAlpha(int(240 * fade))
-            painter.setPen(QPen(c1, 2.3))
+            # 4 tactical corner brackets snapping inward from 24px -> 12px
+            half = 24.0 - 12.0 * min(1.05, snap) + 5.0 * max(0.0, prog - 0.55)
+            blen = 7.5
+            bcol = QColor("#34d399" if prog > 0.45 else "#38bdf8")
+            bcol.setAlpha(int(245 * fade))
+            painter.setPen(QPen(bcol, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.setBrush(Qt.BrushStyle.NoBrush)
+            for sx, sy in ((-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)):
+                cx, cy = rx + sx * half, ry + sy * half
+                painter.drawLine(QPointF(cx, cy), QPointF(cx - sx * blen, cy))
+                painter.drawLine(QPointF(cx, cy), QPointF(cx, cy - sy * blen))
+
+            # Crisp expanding click shockwave ring
+            rad1 = 6.0 + 26.0 * ease
+            c1 = QColor("#2dd4bf")
+            c1.setAlpha(int(185 * fade))
+            painter.setPen(QPen(c1, 1.6))
             painter.drawEllipse(QPointF(rx, ry), rad1, rad1)
 
-            if prog > 0.14:
-                p2 = min(1.0, (prog - 0.14) / 0.86)
-                rad2 = 5.0 + 24.0 * (1.0 - (1.0 - p2) ** 2.2)
-                c2 = QColor("#818cf8")
-                c2.setAlpha(int(205 * (1.0 - p2)))
-                painter.setPen(QPen(c2, 1.7))
-                painter.drawEllipse(QPointF(rx, ry), rad2, rad2)
-
-            if prog < 0.55:
-                tick_fade = 1.0 - prog / 0.55
-                painter.setPen(QPen(QColor(240, 253, 250, int(210 * tick_fade)), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                off, tlen = 6.0 + 4.0 * ease, 5.0
-                painter.drawLine(QPointF(rx - off - tlen, ry), QPointF(rx - off, ry))
-                painter.drawLine(QPointF(rx + off, ry), QPointF(rx + off + tlen, ry))
-                painter.drawLine(QPointF(rx, ry - off - tlen), QPointF(rx, ry - off))
-                painter.drawLine(QPointF(rx, ry + off), QPointF(rx, ry + off + tlen))
-
+            # Center precision dot
             core = QColor("#f8fafc")
             core.setAlpha(int(255 * fade))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(core)
-            painter.drawEllipse(QPointF(rx, ry), 3.6, 3.6)
+            painter.drawEllipse(QPointF(rx, ry), 3.0, 3.0)
 
         # 5. Flagship Coaching Annotations (Spring Box / Breathing Circle / Curved Filled Arrow)
         callout_font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)

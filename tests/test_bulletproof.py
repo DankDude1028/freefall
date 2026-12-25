@@ -375,15 +375,24 @@ def test_speculative_voice_dispatcher_safe_clauses_and_blocks_unsafe():
     from freefall.voice.speculative import SpeculativeClauseDispatcher
 
     disp = SpeculativeClauseDispatcher()
-    # Clause boundary after Chrome triggers open_app immediately
+    # Frame 1: bare browser holds 1 frame in case a URL immediately follows ("open Chrome, go to YouTube")
     acts1 = disp.feed_partial("Open Google Chrome,")
-    assert acts1 == [{"op": "open_app", "name": "chrome"}]
-    # Deduplicated on next partial; now YouTube clause boundary fires open_url preferring Chrome
+    assert acts1 == []
+    # Frame 2: YouTube clause arrives -> fires ONE direct open_url preferring Chrome (no blank tab race!)
     acts2 = disp.feed_partial("Open Google Chrome, go to YouTube, and play")
     assert acts2 == [{"op": "open_url", "url": "https://www.youtube.com", "prefer_browser": "chrome"}]
     # Further speech emits nothing duplicate
     acts3 = disp.feed_partial("Open Google Chrome, go to YouTube, and play the newest Cleetus McFarland video")
     assert acts3 == []
+
+    # Standalone browser command with no URL still fires on 2nd stable partial frame
+    disp.reset()
+    assert disp.feed_partial("Open Google Chrome") == []
+    assert disp.feed_partial("Open Google Chrome") == [{"op": "open_app", "name": "chrome"}]
+
+    # Non-browser apps with a clause boundary still fire immediately on frame 1
+    disp.reset()
+    assert disp.feed_partial("Open Calculator, and") == [{"op": "open_app", "name": "calc"}]
 
     # Unsafe / destructive partial pauses speculation completely
     disp.reset()
@@ -411,7 +420,7 @@ def test_uia_checkbox_state_and_session_turns_prompt():
         recent_history=[],
         session_turns=['Turn: "Open YouTube and play Cleetus" -> window "Cleetus - YouTube (chrome.exe)" (done)'],
     )
-    assert "SESSION_HISTORY" in msg
+    assert "PRIOR_SESSION_TURNS" in msg
     assert "Cleetus - YouTube" in msg
     assert "ctrl+w" in SYSTEM_PROMPT_IMPORT_CHECK()
 
@@ -444,6 +453,93 @@ def test_controller_execute_speculative_guards_and_handoff():
     assert ok2 is False
     ok3, _ = ctrl.execute_speculative({"op": "hotkey", "keys": "alt+f4"})
     assert ok3 is False
+
+
+def test_astra_audit_regressions_negation_invoke_timeout_and_word_confirm():
+    from unittest.mock import patch
+    from freefall.agent.loop import AgentController, Outcome
+    from freefall.input.monitor import HardwareSafetyMonitor
+    from freefall.voice.speculative import SpeculativeClauseDispatcher
+
+    # 1. Negation, hypotheticals, and mid-speech corrections block speculation
+    disp = SpeculativeClauseDispatcher()
+    assert disp.feed_partial("Don't open Chrome, just check if it's running") == []
+    assert disp.feed_partial("If I open Chrome and go to YouTube") == []
+    assert disp.feed_partial("Open Chrome, actually make that Firefox") == []
+    # Spoken order preserved ("Switch to Slack, then open YouTube, and...")
+    disp.reset()
+    ordered = disp.feed_partial("Switch to Slack, then open YouTube, and check")
+    assert [a["op"] for a in ordered] == ["focus_window", "open_url"]
+
+    # 2. Word-boundary confirmation rejection ("notepad" must NOT match "no")
+    cfg = FreefallConfig()
+    executor = Mock()
+    uia = Mock()
+    uia.invoke_button.return_value = None  # Uncertain timeout after dispatch!
+    ctrl = AgentController(cfg, Mock(), uia, executor, HardwareSafetyMonitor())
+    ctrl._awaiting_confirm = True
+    ctrl._confirm_approved = True
+    ctrl.submit_command("open notepad")
+    assert ctrl._awaiting_confirm is True  # Not falsely cancelled by "no" inside "notepad"!
+    ctrl.submit_command("no cancel")
+    assert ctrl._awaiting_confirm is False and ctrl._confirm_approved is False
+
+    # 3. UIA invoke_button returning None (uncertain timeout) NEVER falls through to duplicate physical click
+    win = WindowInfo(hwnd=77, title="Notepad", process_name="Notepad.exe", pid=77, rect=(0, 0, 900, 600))
+    btn = UIElement(1, "btn", "Replace all", "", (100, 100, 200, 130), 150, 115)
+    snap = UISnapshot(window=win, elements=[btn])
+    with patch("freefall.agent.loop.get_foreground_window_info", return_value=win):
+        ok, note = ctrl._dispatch_action({"op": "click_id", "id": 1}, snap, None)
+    assert ok is True and "uncertain" in note.lower()
+    executor.click.assert_not_called()
+    assert Outcome.BLOCKED.value == "blocked"
+
+
+def test_sprint1_semantic_cards_gbnf_adaptive_scroll_bindings_and_cues():
+    from freefall.agent.bindings import EntityRegistry
+    from freefall.agent.loop import _adaptive_scroll_notches
+    from freefall.capture.semantic import annotate_semantic_context
+    from freefall.llm.constraints import FREEFALL_ACTION_GBNF, should_use_grammar
+    from freefall.voice.cues import SpatialSoundCues
+
+    # 1. Semantic UIA Row Grouping pairs shopping/SaaS row metadata onto the row button
+    win = WindowInfo(hwnd=11, title="ByteMart", process_name="msedge.exe", pid=11, rect=(0, 0, 1200, 860))
+    btn1 = UIElement(1, "btn", "Add EcoDrive 2TB", "", (700, 200, 860, 232), 780, 216)
+    btn2 = UIElement(2, "btn", "Add SwiftSSD 2TB", "", (700, 250, 860, 282), 780, 266)
+    t1a = UIElement(0, "text", "$109", "", (320, 204, 380, 228), 350, 216)
+    t1b = UIElement(0, "text", "Arrives next Tuesday", "", (440, 204, 620, 228), 530, 216)
+    t2a = UIElement(0, "text", "$129", "", (320, 254, 380, 278), 350, 266)
+    t2b = UIElement(0, "text", "Arrives Thursday", "", (440, 254, 620, 278), 530, 266)
+    ctx = annotate_semantic_context([btn1, btn2], [t1a, t1b, t2a, t2b])
+    assert ctx[1] == "$109 · Arrives next Tuesday"
+    assert ctx[2] == "$129 · Arrives Thursday"
+    snap = UISnapshot(window=win, elements=[btn1, btn2, t1a, t1b, t2a, t2b])
+    prompt_txt = snap.format_for_prompt(compact=True)
+    assert '{$129 · Arrives Thursday}' in prompt_txt
+
+    # 2. GBNF grammar selection (auto-enabled on Qwen3-VL, off by default on Gemma 4 E4B MTP)
+    assert 'root   ::= action' in FREEFALL_ACTION_GBNF
+    assert should_use_grammar("Qwen3VL-8B-Instruct-Q4_K_M.gguf", None) is True
+    assert should_use_grammar("gemma-4-E4B-it-Q4_0.gguf", None) is False
+    assert should_use_grammar("gemma-4-E4B-it-Q4_0.gguf", True) is True
+
+    # 3. DPI/viewport adaptive scroll sizing
+    assert 4 <= _adaptive_scroll_notches(win) <= 6
+
+    # 4. Entity Registry binds browser tabs & formats compactly
+    reg = EntityRegistry()
+    reg.bind(hwnd=55, process_name="chrome.exe", title="Cleetus - YouTube", url="https://youtube.com/watch?v=1", created_by_agent=True)
+    latest = reg.latest_closable()
+    assert latest is not None and latest.kind == "browser_tab" and latest.created_by_agent is True
+    assert "browser_tab" in reg.format_for_prompt()[0]
+
+    # 5. Spatial sound cues synthesize valid WAV headers and respect mic suppression
+    cues = SpatialSoundCues(enabled=True)
+    assert cues._clips["done"][:4] == b"RIFF"
+    cues.set_mic_active(True)
+    assert cues.play("done") is False
+
+
 
 
 

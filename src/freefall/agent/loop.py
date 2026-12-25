@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import re
 from collections import deque
 from dataclasses import dataclass
+from enum import Enum
 import threading
 import time
 from typing import Any, Callable
 
+from freefall.agent.bindings import EntityRegistry
 from freefall.agent.direct import parse_commands, resolve, matches_context, final_click
 from freefall.agent.memory import UserMemory
 from freefall.agent.planner import TaskPlanner
@@ -77,6 +80,19 @@ def _is_multi_stage_goal(goal: str) -> bool:
     return bool(_MULTI_STAGE_GOAL_RE.search(goal))
 
 
+class Outcome(str, Enum):
+    """Explicit terminal outcomes so failed/aborted turns never poison _session_turns as 'completed'."""
+    VERIFIED = "verified"
+    INPUT_SENT = "input_sent"
+    NEEDS_CLARIFICATION = "needs_clarification"
+    BLOCKED = "blocked"
+    DENIED = "denied"
+    INTERRUPTED = "interrupted"
+    FAILED = "failed"
+    STEP_LIMIT = "step_limit"
+    UNKNOWN = "unknown"
+
+
 @dataclass(slots=True)
 class TelemetryEvent:
     tier: str
@@ -105,7 +121,35 @@ class AgentCallbacks:
     on_confirm_needed: Callable[[RiskAssessment], None] = lambda risk: None
     on_model_ready: Callable[[ModelInfo], None] = lambda info: None
     on_speak: Callable[[str], None] = lambda text: None
+    on_mission: Callable[[dict[str, Any]], None] = lambda data: None
+    on_spec_pill: Callable[[str, str, str, float], None] = lambda pid, lbl, st, ms: None
     allow_action: Callable[[dict, object], bool] = lambda action, bundle: True
+
+
+def _adaptive_scroll_notches(window, requested: int | None = None) -> int:
+    """Compute DPI- and viewport-height-aware scroll wheel notches (~55% viewport jump = 45% overlap).
+
+    Eliminates both DPI-scaled section skipping (V09) and excessive tiny scroll loops (A07/T06).
+    """
+    wh = 860
+    dpi_scale = 1.0
+    if window is not None:
+        try:
+            wh = max(360, int(window.rect[3] - window.rect[1]))
+        except Exception:
+            wh = 860
+        try:
+            hwnd = int(window.hwnd)
+            if hwnd > 0:
+                dpi = int(ctypes.windll.user32.GetDpiForWindow(hwnd))
+                if 72 <= dpi <= 384:
+                    dpi_scale = dpi / 96.0
+        except Exception:
+            dpi_scale = 1.0
+    ideal = max(4, min(7, int(round((wh * 0.56) / (100.0 * dpi_scale)))))
+    if requested is not None and requested > 0:
+        return max(3, min(ideal + 1, max(ideal, requested)))
+    return ideal
 
 
 def stable_after_scroll(before, after, action):
@@ -167,14 +211,19 @@ class AgentController:
         self._is_running = False
         self._current_goal = ""
         self._session_turns: deque[dict[str, str]] = deque(maxlen=5)
+        self._entities = EntityRegistry(maxlen=8)
+        self._exec_lock = threading.Lock()
         self._spec_lock = threading.Lock()
         self._spec_notes: list[tuple[float, str]] = []
+        self._spec_started_at: float = 0.0
 
     def clear_session(self) -> None:
-        """Reset multi-turn conversation history and pending speculative notes (used between independent tasks)."""
+        """Reset multi-turn conversation history, entity bindings, and pending speculative notes."""
         self._session_turns.clear()
+        self._entities.clear()
         with self._spec_lock:
             self._spec_notes.clear()
+            self._spec_started_at = 0.0
 
     def execute_speculative(self, action: dict[str, Any]) -> tuple[bool, str]:
         """Execute a strictly safe, reversible Tier-0 navigation action while the user is still speaking."""
@@ -183,25 +232,44 @@ class AgentController:
         op = str(action.get("op", ""))
         if op not in ("open_app", "open_url", "focus_window"):
             return False, f"Speculative op '{op}' rejected"
-        self._monitor.set_agent_acting(True)
+        if not self._exec_lock.acquire(blocking=False):
+            return False, "Executor busy"
+        t_start = time.perf_counter()
+        pill_id = f"{op}:{action.get('name') or action.get('url') or action.get('query') or ''}"
+        pill_lbl = str(action.get("name") or action.get("url") or action.get("query") or op)
+        pill_lbl = pill_lbl.replace("https://www.", "").replace("https://", "").split("/")[0].title()
+        self._cb.on_spec_pill(pill_id, pill_lbl, "executing", 0.0)
         try:
-            if op == "open_app":
-                ok, note = self._executor.open_app(str(action.get("name", "")))
-            elif op == "open_url":
-                ok, note = self._executor.open_url(
-                    str(action.get("url", "")),
-                    prefer_browser=str(action.get("prefer_browser", "")),
-                )
-            else:
-                ok, note = self._executor.focus_window(str(action.get("query", "")))
+            if self._is_running or self._awaiting_confirm or self._monitor.abort_event.is_set():
+                return False, "Busy or aborted"
+            self._monitor.set_agent_acting(True)
+            try:
+                if op == "open_app":
+                    ok, note = self._executor.open_app(str(action.get("name", "")))
+                elif op == "open_url":
+                    ok, note = self._executor.open_url(
+                        str(action.get("url", "")),
+                        prefer_browser=str(action.get("prefer_browser", "")),
+                    )
+                else:
+                    ok, note = self._executor.focus_window(str(action.get("query", "")))
+            finally:
+                if not self._is_running:
+                    self._monitor.set_agent_acting(False)
         finally:
-            self._monitor.set_agent_acting(False)
+            self._exec_lock.release()
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
         if ok:
             with self._spec_lock:
                 self._spec_notes.append((time.perf_counter(), note))
+                if not self._spec_started_at:
+                    self._spec_started_at = time.perf_counter()
                 if len(self._spec_notes) > 8:
                     self._spec_notes = self._spec_notes[-8:]
+            self._cb.on_spec_pill(pill_id, pill_lbl, "verified", elapsed_ms)
             self._cb.on_log("spec", f"Speculative: {note}")
+        else:
+            self._cb.on_spec_pill(pill_id, pill_lbl, "cancelled", elapsed_ms)
         return ok, note
 
     def _consume_speculative_notes(self, max_age_s: float = 15.0) -> list[str]:
@@ -289,6 +357,28 @@ class AgentController:
         self._schedule(_fetch())
 
     def switch_model(self, model_id: str) -> None:
+        if self._cfg.llm.backend == "llama" and (model_id.lower().endswith(".gguf") or "\\" in model_id or "/" in model_id or any(k in model_id.lower() for k in ("gemma", "qwen", "bonsai"))):
+            if self._is_running:
+                self._cb.on_log("warn", "Finish or stop the current task before hot-swapping local model weights.")
+                return
+
+            async def _swap() -> None:
+                short = model_id.split("\\")[-1].split("/")[-1]
+                self._cb.on_state("acting", f"Loading local model {short}…")
+                self._cb.on_log("system", f"Hot-swapping llama-server to {short}…")
+                try:
+                    info = await self._llm.hot_swap_local_model(model_id)
+                    self._cb.on_model_ready(info)
+                    mode = "Hybrid Vision + UIA" if self._llm.vision_available else "Hyper-Fast UIA Mode"
+                    self._cb.on_state("idle", f"Ready · {short}")
+                    self._cb.on_log("system", f"Switched local model to {info.id} ({mode})")
+                except Exception as exc:
+                    self._cb.on_state("idle", "Model switch failed")
+                    self._cb.on_log("error", str(exc))
+
+            self._schedule(_swap())
+            return
+
         info = self._llm.set_model(model_id)
         self._cb.on_model_ready(info)
         mode = "Hybrid Vision + UIA" if self._llm.vision_available else "Hyper-Fast UIA Mode"
@@ -305,15 +395,17 @@ class AgentController:
         if not cleaned:
             return
 
-        # Voice/text confirmation shortcut when paused on safety gate
+        # Voice/text confirmation shortcut when paused on safety gate (word-boundary match so "notepad" != "no")
         if self._awaiting_confirm:
-            low = cleaned.lower()
-            if low.strip(" .!?") in ("yes", "confirm", "approve", "go ahead", "do it", "proceed", "ok"):
+            low = cleaned.lower().strip(" .!?")
+            if low in ("yes", "confirm", "approve", "go ahead", "do it", "proceed", "ok", "yeah", "yep"):
                 self.resolve_confirmation(True)
                 return
-            if any(w in low for w in ("no", "cancel", "stop", "deny", "abort", "don't")):
+            if re.search(r"\b(no|nope|cancel|stop|deny|abort|don'?t)\b", low):
                 self.resolve_confirmation(False)
                 return
+            self._cb.on_log("warn", "Awaiting confirmation — say 'yes' to approve or 'no' to cancel.")
+            return
 
         if self._is_running:
             with self._steering_lock:
@@ -391,8 +483,10 @@ class AgentController:
         self._monitor.abort_event.clear()
         self._batch_cancel.clear()
         history: list[str] = []
-        for spec_note in self._consume_speculative_notes():
-            history.append(f"ALREADY PRE-EXECUTED while user was speaking: {spec_note} (do NOT re-open if already open)")
+        spec_context: list[str] = [
+            f"ALREADY LAUNCHED mid-speech: {spec_note}. Check current WINDOW title — you may still use open_url for a specific search/destination URL."
+            for spec_note in self._consume_speculative_notes()
+        ]
         seen_view_texts: list[str] = []
         recent_sigs: list[str] = []
         dup_skips = 0
@@ -400,7 +494,8 @@ class AgentController:
         pending_zoom: tuple[int, int] | None = None
         current_goal = goal
         self._current_goal = goal
-        final_outcome = "completed"
+        final_outcome = Outcome.UNKNOWN
+        final_summary = ""
         pending = parse_commands(goal) if self._cfg.speed.direct_resolver and self._cfg.speed.preset != "careful" else []
         retries = 0
         retry_start = None
@@ -420,6 +515,26 @@ class AgentController:
 
         self._cb.on_state("acting", f"Running: {goal}")
         self._cb.on_log("user", goal)
+        t_mission_start = time.perf_counter()
+        mission_items: list[dict[str, Any]] = []
+        for s_note in spec_context:
+            clean_s = s_note.split("mid-speech: ", 1)[-1].split(". Check", 1)[0]
+            mission_items.append({"title": f"Speculative: {clean_s}", "state": "done", "elapsed": "pre-speech"})
+
+        def _emit_mission(status: str = "running", detail: str = "", bound: str = "") -> None:
+            latest_ent = self._entities.latest()
+            self._cb.on_mission(
+                {
+                    "goal": current_goal,
+                    "status": status,
+                    "detail": detail,
+                    "bound": bound or (latest_ent.short_label() if latest_ent else ""),
+                    "elapsed_s": round(time.perf_counter() - t_mission_start, 2),
+                    "items": list(mission_items[-6:]),
+                }
+            )
+
+        _emit_mission("running", "Observing active workspace…")
 
         try:
             info = self._llm.active_model or await self._llm.ensure_ready()
@@ -611,11 +726,25 @@ class AgentController:
                         _no_visual_change = False
                     if _no_visual_change:
                         zero_effect_streak += 1
-                        avoid_keys[_key_prev] = "NO EFFECT / BLOCKED BY MODAL — DO NOT CLICK"
-                        history.append(
-                            "WARNING: Previous click had NO visual/UI effect (likely covered by a popup/modal overlay "
-                            "or disabled). Dismiss any covering welcome/modal dialog button first or choose another target."
+                        _has_modal_btn = any(
+                            e.role == "btn"
+                            and not e.is_chrome
+                            and re.search(r"\b(dismiss|close|got it|accept|cancel|continue|ok|agree|skip|allow|restore)\b", e.name, re.I)
+                            and (e.role, e.name) != _key_prev
+                            for e in bundle.uia.elements
                         )
+                        if _has_modal_btn:
+                            avoid_keys[_key_prev] = "NO EFFECT / BLOCKED BY MODAL — DISMISS POPUP FIRST"
+                            history.append(
+                                "WARNING: Previous click had NO visual/UI effect (likely covered by a popup/modal dialog). "
+                                "Dismiss the covering popup/modal button first before clicking background controls."
+                            )
+                        else:
+                            avoid_keys[_key_prev] = "NO NEW CHANGE — ALREADY APPLIED OR CHECK NEXT STEP"
+                            history.append(
+                                "NOTE: Previous click produced no new UI change (it may already be saved/applied — "
+                                "check VISIBLE_TEXT and emit done if the goal is complete, or pick a different uncompleted control)."
+                            )
                         if zero_effect_streak >= 2 and self._llm.vision_available and bundle.tier == "Tier 1 UIA":
                             force_vision_next = True
                     else:
@@ -645,7 +774,7 @@ class AgentController:
                     prior_unseen = [unseen_all[idx] for idx, _ in sorted(scored, key=lambda pair: pair[0])]
                 else:
                     prior_unseen = unseen_all
-                hist_for_prompt = list(history)
+                hist_for_prompt = list(spec_context) + list(history)
                 if prior_unseen:
                     hist_for_prompt.append("Previously seen on earlier tab/scroll (untrusted): " + " | ".join(prior_unseen))
                 mem_notes = self._memory.relevant_notes(current_goal)
@@ -670,6 +799,9 @@ class AgentController:
                         f'Turn: "{t["goal"]}" -> window "{t["window"]}" ({t["outcome"]})'
                         for t in list(self._session_turns)[-3:]
                     ]
+                    ent_lines = self._entities.format_for_prompt(limit=2)
+                    if ent_lines:
+                        session_ctx.extend(f"Bound entity: {el}" for el in ent_lines)
                 user_prompt = build_step_message(
                     goal=current_goal,
                     step_num=step,
@@ -714,7 +846,7 @@ class AgentController:
                 async for action in stream:
                     if self._monitor.abort_event.is_set() or self._batch_cancel.is_set():
                         break
-                    if not reaction_ms:
+                    if not reaction_ms and action.get("op") != "think":
                         reaction_ms = (time.perf_counter() - t_step) * 1000
                     if executed_in_step >= self._cfg.speed.max_batch_actions:
                         break
@@ -766,6 +898,20 @@ class AgentController:
                             break
 
                     if op == "done":
+                        if (
+                            step == 1
+                            and executed_in_step == 0
+                            and not history
+                            and not multi_stage_goal
+                            and re.search(r"\b(close|shut|quit|exit|open|launch|click|type|play|copy|save)\b", current_goal, re.I)
+                        ):
+                            self._cb.on_log("system", "Blocked zero-action done on Step 1 — prompting action")
+                            history.append(
+                                "You have NOT sent any action for this goal yet! Execute the requested action first "
+                                '(e.g. {"op":"hotkey","keys":"ctrl+w"} or "alt+f4" to close a tab/window), then emit done.'
+                            )
+                            executed_in_step += 1
+                            break
                         if multi_stage_goal and premature_done_skips < 15:
                             vis_joined = " ".join(e.name for e in bundle.uia.elements if e.role == "text")
                             vis_low = vis_joined.lower()
@@ -786,7 +932,8 @@ class AgentController:
                                 executed_in_step += 1
                                 break
                         summary = str(action.get("summary") or "Task complete.")
-                        final_outcome = summary
+                        final_outcome = Outcome.VERIFIED
+                        final_summary = summary
                         self._cb.on_log("done", summary)
                         self._cb.on_state("idle", summary)
                         self._cb.on_speak(summary)
@@ -795,6 +942,8 @@ class AgentController:
 
                     if op == "ask":
                         q = str(action.get("question") or "Need clarification.")
+                        final_outcome = Outcome.NEEDS_CLARIFICATION
+                        final_summary = q
                         self._cb.on_log("ask", q)
                         self._cb.on_state("idle", q)
                         self._cb.on_speak(q)
@@ -921,8 +1070,13 @@ class AgentController:
                             history.append("Browser document is not an input. Use the editable field ID.")
                             executed_in_step += 1
                             break
-                        if field.role == "combo" and not re.search(
-                            r"right[- ]click|context menu", current_goal, re.I
+                        if (
+                            field.role == "combo"
+                            and not re.search(r"right[- ]click|context menu", current_goal, re.I)
+                            and not (
+                                op == "type_id"
+                                and re.search(r"\b(search|find|query|ask|filter|message|prompt)\b", field.name, re.I)
+                            )
                         ):
                             action = {"op": "click_id", "id": field.id}
                             op = "click_id"
@@ -955,6 +1109,8 @@ class AgentController:
                         action = dict(op="drag", x1=src.cx, y1=src.cy, x2=dst.cx, y2=dst.cy, normalized=False)
                         op = "drag"
                     if not self._cb.allow_action(action, bundle):
+                        final_outcome = Outcome.BLOCKED
+                        final_summary = f"Scope violation: {op}"
                         self._cb.on_log("warn", f"Outside allowed window or action scope: {op}")
                         self._cb.on_state("idle", "Scope violation")
                         task_finished = True
@@ -981,6 +1137,8 @@ class AgentController:
                         # Wait asynchronously for user confirmation
                         approved = await asyncio.to_thread(self._wait_confirm)
                         if not approved or self._monitor.abort_event.is_set():
+                            final_outcome = Outcome.DENIED
+                            final_summary = f"Cancelled: {risk.action_summary}"
                             self._cb.on_log("warn", f"Cancelled high-risk action: {risk.action_summary}")
                             self._cb.on_state("idle", "Action cancelled by user")
                             task_finished = True
@@ -989,6 +1147,8 @@ class AgentController:
                             current = await asyncio.to_thread(self._uia.snapshot)
                             if (current.error or current.window != bundle.uia.window or
                                     current.elements != bundle.uia.elements):
+                                final_outcome = Outcome.BLOCKED
+                                final_summary = "Target changed during confirmation"
                                 self._cb.on_state("idle", "Target changed during confirmation. Stopped.")
                                 task_finished = True
                                 break
@@ -1001,7 +1161,10 @@ class AgentController:
                     is_dup = (
                         recent_sigs
                         and recent_sigs[-1] == action_sig
-                        and op in ("click_id", "drag", "click", "type")
+                        and (
+                            op in ("click_id", "drag", "click", "type")
+                            or (op == "type_id" and bool(action.get("enter")))
+                        )
                     ) or (
                         len(recent_sigs) >= 2
                         and recent_sigs[-1] == recent_sigs[-2] == action_sig
@@ -1020,16 +1183,24 @@ class AgentController:
 
                     # Button behind a retracting native popup may still be occluded (in both direct and model-only modes).
                     if selection and direct and target and target.role == "btn" and pending[0].verb == "click":
-                        ok = await asyncio.to_thread(
+                        invoked = await asyncio.to_thread(
                             self._uia.invoke_button, bundle.uia.window, target, self._monitor.abort_event.is_set
                         )
-                        note = "UIA Invoke " + summarize_action(action, target) if ok else "Unable to invoke button"
+                        if invoked is None:
+                            ok, note = True, "UIA Invoke uncertain (timeout) — verifying state"
+                        elif invoked:
+                            ok, note = True, "UIA Invoke " + summarize_action(action, target)
+                        else:
+                            ok, note = False, "Unable to invoke button"
                     elif after_item_select and op == "click_id" and target and target.role == "btn":
                         invoked = await asyncio.to_thread(
                             self._uia.invoke_button, bundle.uia.window, target, self._monitor.abort_event.is_set
                         )
                         if invoked is True:
                             ok, note = True, summarize_action(action, target)
+                        elif invoked is None:
+                            # Uncertain timeout AFTER dispatch — NEVER double-click! Refresh screen instead.
+                            ok, note = True, f"UIA Invoke uncertain ({summarize_action(action, target)}) — verifying"
                         else:
                             ok, note = await asyncio.to_thread(
                                 self._dispatch_action, action, bundle.uia, bundle.frame, False
@@ -1066,8 +1237,22 @@ class AgentController:
                     else:
                         history.append(f"{op} {'executed' if ok else 'failed'}: {note}")
                     self._cb.on_log("action" if ok else "warn", note)
+                    mission_items.append(
+                        {
+                            "title": note[:62],
+                            "state": "done" if ok else "warn",
+                            "elapsed": f"{time.perf_counter() - t_mission_start:.2f}s",
+                        }
+                    )
+                    _emit_mission(
+                        "running",
+                        f"Step {step} · {tier_used} · {note[:54]}",
+                        bound=(f"{bundle.uia.window.process_name.replace('.exe','')} › {bundle.uia.window.title[:38]}" if bundle.uia.window else ""),
+                    )
 
                     if not ok and direct:
+                        final_outcome = Outcome.FAILED
+                        final_summary = "Input failed"
                         self._cb.on_state("idle", "Input failed, stopped command sequence")
                         task_finished = True
                         break
@@ -1082,6 +1267,8 @@ class AgentController:
                         if last_verb != "scroll":
                             pending.pop(0)
                         if not pending:
+                            final_outcome = Outcome.INPUT_SENT
+                            final_summary = "Requested inputs sent"
                             self._cb.on_log("done", "Requested inputs sent")
                             self._cb.on_state("idle", "Requested inputs sent")
                             task_finished = True
@@ -1094,6 +1281,8 @@ class AgentController:
                         and final_click(current_goal, target.name)
                     ):
                         await asyncio.sleep(0.06)
+                        final_outcome = Outcome.INPUT_SENT
+                        final_summary = "Final requested click sent"
                         self._cb.on_state("idle", "Final requested click sent")
                         task_finished = True
                         break
@@ -1103,24 +1292,27 @@ class AgentController:
                     # refresh UIA before clicking the adjacent submit button.
                     if op == "type_id" and len(recent_sigs) >= 2 and recent_sigs[-2].startswith("scroll:"):
                         break
-                    # Break batch after window/menu/dialog-opening actions so newly opened UI can render and take focus
-                    dialog_hotkey = (
+                    # Hard action barriers: break streamed batch whenever an action can change tabs,
+                    # documents, windows, focus, or open dialogs so the next action sees fresh UIA/Vision.
+                    barrier_hotkey = (
                         op == "hotkey"
                         and str(action.get("keys", "")).strip().lower()
                         in {
                             "ctrl+f", "ctrl+h", "ctrl+k", "ctrl+p", "ctrl+o",
-                            "ctrl+n", "ctrl+l", "ctrl+t", "ctrl+shift+p", "f2",
+                            "ctrl+n", "ctrl+l", "ctrl+t", "ctrl+w", "ctrl+shift+p",
+                            "alt+f4", "alt+tab", "f2",
                         }
                     )
                     if (
                         op in ("focus_window", "open_app", "open_url")
-                        or dialog_hotkey
+                        or barrier_hotkey
+                        or (op == "type_id" and bool(action.get("enter")))
                         or action.get("button") == "right"
                         or (target and target.role in ("combo", "item"))
                         or (
                             op == "click_id"
                             and target
-                            and target.role == "btn"
+                            and target.role in ("btn", "link", "tab")
                             and bundle.uia.window
                             and bundle.uia.window.process_name.lower() in ("msedge.exe", "chrome.exe")
                         )
@@ -1137,6 +1329,8 @@ class AgentController:
                     dup_skips += 1
                     max_dup_skips = 3 if multi_stage_goal else 2
                     if dup_skips >= max_dup_skips:
+                        final_outcome = Outcome.BLOCKED
+                        final_summary = f"Stopped repeated action: {skipped_dup_sig}"
                         self._cb.on_log("warn", f"Stopped duplicate action: {skipped_dup_sig}")
                         self._cb.on_state("idle", "Stopped repeated action")
                         task_finished = True
@@ -1214,17 +1408,36 @@ class AgentController:
                         self._cb.on_log("warn", "Model returned no actionable JSON — retrying once.")
                         history.append("Output ONLY valid JSONL action(s) for the current screen, or {\"op\":\"done\"}.")
                         continue
+                    final_outcome = Outcome.FAILED
+                    final_summary = "No actionable JSON emitted"
                     self._cb.on_log("warn", "Model returned no actionable JSON — stopping step loop.")
                     self._cb.on_state("idle", "No action emitted")
                     break
                 empty_json_streak = 0
 
                 # 3. Zero-blind-sleep visual diff settle
-                if should_settle and direct and last_verb != "scroll":
+                if should_settle and op in ("open_app", "open_url"):
+                    # Wait tightly for the newly launched app/URL window or tab title to appear (prevents double-launches!)
+                    _prev_hwnd = bundle.uia.window.hwnd if bundle.uia.window else 0
+                    _prev_title = bundle.uia.window.title if bundle.uia.window else ""
+                    _target_app = str(action.get("name", "")).lower()
+                    _wants_explorer = any(k in _target_app for k in ("explorer", "file", "download", "document", "desktop", "picture", "video", "music"))
+                    _dl = time.perf_counter() + (1.8 if op == "open_url" else 4.5)
+                    while time.perf_counter() < _dl and not self._monitor.abort_event.is_set():
+                        _fg_now = await asyncio.to_thread(get_foreground_window_info)
+                        if (
+                            _fg_now
+                            and (_fg_now.hwnd != _prev_hwnd or _fg_now.title != _prev_title)
+                            and (_wants_explorer or _fg_now.process_name.lower() != "explorer.exe")
+                        ):
+                            await asyncio.sleep(0.35 if op == "open_url" else 0.55)
+                            break
+                        await asyncio.sleep(0.05)
+                elif should_settle and direct and last_verb != "scroll":
                     delay = {"combo": 0.085, "item": 0.04, "fill": 0.008, "replace": 0.008}
                     await asyncio.sleep(delay.get(last_verb, 0.016))
                 elif should_settle and compact and op == "click_id" and target and target.role in ("btn","combo","item","region"):
-                    await asyncio.sleep(0.14 if target.role == "item" else 0.1 if target.role == "combo" else 0.035)
+                    await asyncio.sleep(0.14 if target.role == "item" else 0.1 if target.role == "combo" else 0.065)
                 elif should_settle and op == "hotkey" and str(action.get("keys", "")).strip().lower() in {
                     "ctrl+f", "ctrl+h", "ctrl+k", "ctrl+p", "ctrl+o",
                     "ctrl+n", "ctrl+l", "ctrl+t", "ctrl+shift+p", "f2",
@@ -1247,39 +1460,62 @@ class AgentController:
                         self._monitor.abort_event,
                     )
             else:
+                final_outcome = Outcome.STEP_LIMIT
+                final_summary = f"Reached step limit ({self._cfg.speed.max_steps_per_task})"
                 self._cb.on_state("idle", f"Reached step limit ({self._cfg.speed.max_steps_per_task})")
                 self._cb.on_log("warn", "Paused at step limit — send a follow-up to continue.")
         except asyncio.CancelledError:
+            final_outcome = Outcome.INTERRUPTED
+            final_summary = "Task cancelled"
             self._cb.on_state("idle", "Task cancelled")
         except Exception as exc:
+            final_outcome = Outcome.FAILED
+            final_summary = str(exc)[:80]
             self._cb.on_state("idle", f"Error: {exc}")
             self._cb.on_log("error", f"Agent error: {exc}")
         finally:
             self._monitor.set_agent_acting(False)
             self._is_running = False
             if self._monitor.abort_event.is_set():
-                final_outcome = "interrupted"
+                final_outcome = Outcome.INTERRUPTED
+                final_summary = "Input interrupted"
                 self._cb.on_state("idle", "Input interrupted")
             try:
                 fg_end = get_foreground_window_info()
                 win_desc = f"{fg_end.title[:60]} ({fg_end.process_name})" if fg_end else ""
+                if fg_end and "freefall" not in fg_end.title.lower():
+                    self._entities.bind(
+                        hwnd=fg_end.hwnd,
+                        process_name=fg_end.process_name,
+                        title=fg_end.title,
+                        created_by_agent=bool(spec_context or any(h.startswith(("open_app", "open_url")) for h in history)),
+                    )
+                outcome_label = f"{final_outcome.value}: {final_summary}" if final_summary else final_outcome.value
                 self._session_turns.append(
                     {
                         "goal": current_goal[:140],
                         "window": win_desc,
-                        "outcome": final_outcome[:100],
+                        "outcome": outcome_label[:110],
                     }
+                )
+                _emit_mission(
+                    status="done" if final_outcome in (Outcome.VERIFIED, Outcome.INPUT_SENT) else "warn",
+                    detail=final_summary or final_outcome.value,
+                    bound=win_desc,
                 )
             except Exception:
                 pass
 
     def _wait_confirm(self) -> bool:
         timeout = self._cfg.safety.confirm_timeout_seconds
-        if timeout > 0:
-            self._confirm_event.wait(timeout=timeout)
-        else:
-            self._confirm_event.wait()
-        return self._confirm_approved
+        try:
+            if timeout > 0:
+                self._confirm_event.wait(timeout=timeout)
+            else:
+                self._confirm_event.wait()
+            return self._confirm_approved
+        finally:
+            self._awaiting_confirm = False
 
     def _dispatch_action(self, action: dict[str, Any], uia_snap, frame: CapturedFrame | None, fresh: bool = False) -> tuple[bool, str]:
         op = action.get("op", "")
@@ -1354,8 +1590,8 @@ class AgentController:
                 and isinstance(self._uia, UIAExtractor)
             ):
                 wl, wt, wr, wb = uia_snap.window.rect
-                if (wb - wt) >= 350 and (el.rect[3] > wb - 28 or el.rect[1] < wt + 42):
-                    nudge = -4 if el.rect[3] > wb - 28 else 4
+                if (wb - wt) >= 350 and (el.rect[3] > wb - 44 or el.rect[1] < wt + 44):
+                    nudge = -4 if el.rect[3] > wb - 44 else 4
                     self._executor.scroll(nudge, x=(wl + wr) // 2, y=(wt + wb) // 2)
                     if self._executor.interruptible_wait(220):
                         refreshed = self._uia.snapshot()
@@ -1367,6 +1603,12 @@ class AgentController:
                             ]
                             if len(matches) == 1:
                                 el = matches[0]
+                            else:
+                                return False, "Target moved after scroll nudge — refresh before clicking"
+                        else:
+                            return False, "Window changed during scroll nudge"
+                    else:
+                        return False, "Aborted during scroll nudge"
             l, t, r, b = el.rect
             self._cb.on_highlight(l, t, r, b, el.name or f"#{el.id}", "#00e5ff")
             self._cb.on_reticle(el.cx, el.cy, el.name or f"#{el.id}")
@@ -1382,8 +1624,12 @@ class AgentController:
                 and clicks == 1
                 and uia_snap.window is not None
             ):
-                if self._uia.invoke_button(uia_snap.window, el, self._monitor.abort_event.is_set) is True:
+                inv_res = self._uia.invoke_button(uia_snap.window, el, self._monitor.abort_event.is_set)
+                if inv_res is True:
                     return True, summarize_action(action, el)
+                if inv_res is None:
+                    # Uncertain timeout after dispatch — NEVER fall through to duplicate physical click!
+                    return True, f"UIA Invoke uncertain ({summarize_action(action, el)}) — verifying"
 
             keep_caret = op == "type_id" and el.is_focused and el.role in ("doc","input")
             focused_via_uia = False
@@ -1431,14 +1677,16 @@ class AgentController:
 
         if op == "scroll":
             direction = str(action.get("direction", "")).lower().strip()
-            amount = abs(int(action.get("amount", 6)))
+            raw_req = action.get("amount")
+            req_int = abs(int(raw_req)) if raw_req is not None else None
+            notches = _adaptive_scroll_notches(uia_snap.window if uia_snap else None, requested=req_int)
             if direction == "down":
-                delta = -max(3, amount)
+                delta = -notches
             elif direction == "up":
-                delta = max(3, amount)
+                delta = notches
             else:
-                raw_d = int(action.get("delta", -6))
-                delta = -max(3, abs(raw_d) if abs(raw_d) <= 20 else 6) if raw_d < 0 else (max(3, raw_d) if raw_d <= 20 else 6)
+                raw_d = int(action.get("delta", -notches))
+                delta = -notches if raw_d < 0 else notches
             x = y = None
             if "x" in action and "y" in action:
                 x, y = self._resolve_coordinates(action, frame)
@@ -1458,9 +1706,16 @@ class AgentController:
                 and uia_snap.window
                 and uia_snap.window.process_name.lower() in ("chrome.exe", "msedge.exe")
             ):
+                vis_inps = [e for e in uia_snap.elements if not e.is_chrome and e.role in ("input", "combo")]
+                if vis_inps:
+                    hint = ", ".join(f'#{e.id} "{e.name}"' for e in vis_inps[:4])
+                    return (
+                        False,
+                        f'No [input] is focused in browser. Use type_id on a visible [input] ({hint}), or use open_url to navigate directly.',
+                    )
                 return (
                     False,
-                    "No [input] is focused in browser. Use type_id on a visible [input], scroll down/up if offscreen, or emit done if already submitted.",
+                    "No [input] is focused in browser. Use type_id on a visible [input], use open_url to navigate directly, or scroll down/up if offscreen.",
                 )
             writer = self._executor.type_document if focused_doc else self._executor.type_text
             ok = writer(text, press_enter=enter)

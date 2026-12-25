@@ -217,12 +217,10 @@ def run_chain_benchmark(model_hint: str = "", out_path: str = "", max_steps: int
         time.sleep(0.5)
         fg_after = get_foreground_window_info()
         title_after = fg_after.title if fg_after else ""
-        still_watching = bool(
-            fg_after
-            and "youtube" in title_after.lower()
-            and title_after == title_before
-        )
-        ok2 = not still_watching and any(t.inputs > 0 for t in st2)
+        hwnd_before = fg_before.hwnd if fg_before else 0
+        hwnd_after = fg_after.hwnd if fg_after else 0
+        tab_or_win_closed = bool(title_before) and (title_after != title_before or hwnd_after != hwnd_before)
+        ok2 = tab_or_win_closed and any(t.inputs > 0 for t in st2)
         rx2 = [t.reaction_ms or t.ttfa_ms for t in st2 if (t.reaction_ms or t.ttfa_ms) > 0]
         r2 = ChainTurnResult(
             turn=2,

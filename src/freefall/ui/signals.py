@@ -20,4 +20,6 @@ class UISignals(QObject):
     voice_listening = Signal(bool)
     voice_preview = Signal(str)
     voice_transcript = Signal(str, float)  # (text, latency_ms)
+    mission_event = Signal(object)  # dict payload for MissionChecklistDrawer
+    spec_pill_event = Signal(str, str, str, float)  # (pill_id, label, state, latency_ms)
     toggle_hud = Signal()

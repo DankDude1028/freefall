@@ -479,6 +479,44 @@ class InputExecutor:
     # ---------- Tier 0 OS Fast-Path ----------
 
     _start_menu_cache: dict[str, Path] | None = None
+    _start_apps_cache: dict[str, str] | None = None
+
+    @classmethod
+    def discover_start_apps(cls, force_refresh: bool = False) -> dict[str, str]:
+        """Lazily index ALL Windows 11 Start / MSIX / Store apps via Get-StartApps (Claude, WhatsApp, etc.)."""
+        if cls._start_apps_cache is not None and not force_refresh:
+            return cls._start_apps_cache
+        found: dict[str, str] = {}
+        try:
+            import json as _json
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                raw = _json.loads(proc.stdout)
+                if isinstance(raw, dict):
+                    raw = [raw]
+                for item in raw:
+                    nm = str(item.get("Name") or "").strip().lower()
+                    aid = str(item.get("AppID") or "").strip()
+                    if nm and aid and nm not in found:
+                        found[nm] = aid
+        except Exception:
+            pass
+        cls._start_apps_cache = found
+        return found
 
     @classmethod
     def discover_start_menu_apps(cls, force_refresh: bool = False) -> dict[str, Path]:
@@ -529,24 +567,24 @@ class InputExecutor:
             except Exception as exc:
                 return False, f"Could not open folder '{key}': {exc}"
 
-        # 2. Fast-path built-in aliases & executables
-        candidates = APP_ALIASES.get(key, [app_name.strip()])
-        for cand in candidates:
-            if cand.endswith(":"):
-                try:
-                    os.startfile(cand)  # type: ignore[attr-defined]
-                    return True, f"Opened URI {cand}"
-                except Exception:
-                    continue
-            resolved = cand if os.path.exists(cand) else shutil.which(cand)
-            if resolved:
-                try:
-                    subprocess.Popen([resolved], close_fds=True)
-                    return True, f"Launched {resolved}"
-                except Exception:
-                    continue
+        # 2. Fast-path built-in GUI aliases (explicitly mapped apps like chrome, notepad, calc, vscode)
+        if key in APP_ALIASES:
+            for cand in APP_ALIASES[key]:
+                if cand.endswith(":"):
+                    try:
+                        os.startfile(cand)  # type: ignore[attr-defined]
+                        return True, f"Opened URI {cand}"
+                    except Exception:
+                        continue
+                resolved = cand if os.path.exists(cand) else shutil.which(cand)
+                if resolved:
+                    try:
+                        subprocess.Popen([resolved], close_fds=True)
+                        return True, f"Launched {resolved}"
+                    except Exception:
+                        continue
 
-        # 3. Universal Start Menu .lnk discovery (OBS, Steam, Discord, Photoshop, Word, etc.)
+        # 3. Universal Start Menu .lnk GUI discovery (OBS, Steam, Discord, Photoshop, Word, etc.)
         shortcuts = self.discover_start_menu_apps()
         shortcut = shortcuts.get(key)
         if shortcut is None:
@@ -562,7 +600,40 @@ class InputExecutor:
             except Exception:
                 pass
 
-        # 4. Final fallback: Windows shell App Paths / Start lookup
+        # 4. Universal Windows 11 MSIX / Store / Start Apps GUI discovery (Claude, ChatGPT, WhatsApp, Photos, etc.)
+        # Checked BEFORE generic PATH executables so npm CLI wrappers like Claude.CMD never hijack desktop apps!
+        start_apps = self.discover_start_apps()
+        app_id = start_apps.get(key)
+        if app_id is None:
+            app_matches = [(name, aid) for name, aid in start_apps.items() if key in name]
+            if app_matches:
+                app_matches.sort(key=lambda pair: len(pair[0]))
+                app_id = app_matches[0][1]
+        if app_id:
+            # If this MSIX/Store desktop app already has a visible window open, bring it to foreground instantly
+            for win in list_visible_windows():
+                if key in win.title.lower() or key in win.process_name.lower():
+                    if focus_window_by_hwnd(win.hwnd):
+                        return True, f'Focused "{win.title}"'
+            try:
+                subprocess.Popen(
+                    ["explorer.exe", f"shell:AppsFolder\\{app_id}"],
+                    close_fds=True,
+                )
+                return True, f"Launched {app_name} ({app_id})"
+            except Exception:
+                pass
+
+        # 5. Generic PATH executable fallback (skip .cmd/.bat if already handled above)
+        resolved = app_name.strip() if os.path.exists(app_name.strip()) else shutil.which(app_name.strip())
+        if resolved:
+            try:
+                subprocess.Popen([resolved], close_fds=True)
+                return True, f"Launched {resolved}"
+            except Exception:
+                pass
+
+        # 6. Final fallback: Windows shell App Paths / Start lookup
         try:
             os.startfile(app_name.strip())  # type: ignore[attr-defined]
             return True, f"Started {app_name}"

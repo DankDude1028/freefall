@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 import time
 
+from freefall.capture.semantic import annotate_semantic_context
 from freefall.win32_utils import WindowInfo, get_foreground_window_info, get_virtual_screen_rect
 
 # Standard UIAutomation property & control-type constants
@@ -19,6 +20,7 @@ UIA_IsControlElementPropertyId = 30016
 UIA_IsPasswordPropertyId = 30019
 UIA_IsOffscreenPropertyId = 30022
 UIA_ValueValuePropertyId = 30045
+UIA_SelectionItemIsSelectedPropertyId = 30079
 UIA_ToggleToggleStatePropertyId = 30086
 
 TreeScope_Element = 0x1
@@ -51,6 +53,9 @@ CHROME_BUTTON_NAMES = {
     "system",
     "application",
     "customize and control",
+    "customize and control google chrome",
+    "address and search bar",
+    "search tabs",
 }
 
 
@@ -83,6 +88,8 @@ class UIElement:
             parts.append(f'val="{self.value}"')
         if self.role == "check" and self.checked is not None:
             parts.append("[checked]" if self.checked else "[unchecked]")
+        elif self.role in ("radio", "tab") and self.checked is not None:
+            parts.append("[selected]" if self.checked else "[unselected]")
         if self.is_focused:
             parts.append("*focused*")
         parts.append(f"@({self.cx},{self.cy})")
@@ -155,11 +162,14 @@ class UISnapshot:
             else:
                 lines.append("ELEMENTS: <none exposed via UIA — use vision coordinates or hotkeys>")
         else:
+            sem_ctx = annotate_semantic_context(interactive, texts)
             lines.append(f"ELEMENTS ({len(interactive)} interactive):")
             for el in interactive:
                 if compact and el.is_chrome:
                     continue
                 line = el.format_line().rsplit(" @(", 1)[0] if compact else el.format_line()
+                if el.id in sem_ctx:
+                    line += f"  {{{sem_ctx[el.id]}}}"
                 if avoid_keys and (el.role, el.name) in avoid_keys:
                     line += f" *{avoid_keys[(el.role, el.name)]}*"
                 lines.append(line)
@@ -243,10 +253,13 @@ def filter_and_rank_elements(
             continue
 
         low_name = name.lower().strip()
-        is_chrome = role in ("btn", "menu") and (
-            low_name in CHROME_BUTTON_NAMES
-            or any(low_name.startswith(p + " ") for p in ("minimize", "maximize", "restore", "close"))
-        )
+        is_chrome = (
+            role in ("btn", "menu")
+            and (
+                low_name in CHROME_BUTTON_NAMES
+                or any(low_name.startswith(p + " ") for p in ("minimize", "maximize", "restore", "close"))
+            )
+        ) or (role == "input" and low_name in ("address and search bar", "search tabs"))
 
         # Coarse spatial dedup (quantize center to 8px grid)
         dedup_key = (role, name.lower(), cx // 8, cy // 8)
@@ -262,8 +275,12 @@ def filter_and_rank_elements(
             priority -= 45
         elif role in ("input", "combo"):
             priority += 45
-        elif role in ("btn", "tab", "menu", "link", "check", "split"):
+        elif role in ("btn", "tab", "menu", "link", "check", "radio", "split"):
             priority += 35
+            if role in ("tab", "radio"):
+                priority += 10
+            if name.lower().startswith(("more options", "more actions")):
+                priority -= 30
         elif role == "text":
             priority += 5
         elif role == "doc":
@@ -390,6 +407,7 @@ class UIAExtractor:
             UIA_AutomationIdPropertyId,
             UIA_IsPasswordPropertyId,
             UIA_ValueValuePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
             UIA_ToggleToggleStatePropertyId,
         ):
             cache_req.AddProperty(prop_id)
@@ -470,6 +488,15 @@ class UIAExtractor:
                                 checked = bool(state)
                         except Exception:
                             checked = None
+                    elif role in ("radio", "tab"):
+                        try:
+                            sel_state = el.GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId)
+                            if isinstance(sel_state, bool):
+                                checked = sel_state
+                            elif type(sel_state) is int and sel_state in (0, 1):
+                                checked = bool(sel_state)
+                        except Exception:
+                            checked = None
                     raw_items.append(
                         {
                             "role": role,
@@ -512,13 +539,15 @@ class UIAExtractor:
                 error="UIA snapshot timed out",
             )
 
-    def invoke_button(self, window: WindowInfo, button: UIElement, aborted) -> bool:
+    def invoke_button(self, window: WindowInfo, button: UIElement, aborted) -> bool | None:
         """Use UIA Invoke after a popup where a closing overlay can swallow pointer input.
 
-        Resolve a fresh unique button on the COM worker. Never retry an invocation
-        that could have reached the provider, even if its response was lost.
+        Returns:
+          - True: invocation definitely completed.
+          - False: invocation definitely was NOT dispatched (safe to fall back to click).
+          - None: invocation timed out AFTER dispatch may have reached the provider (uncertain — NEVER double-click!).
         """
-        def invoke():
+        def invoke() -> bool:
             fg = get_foreground_window_info()
             if aborted() or not fg or fg.hwnd != window.hwnd or fg.rect != window.rect:
                 return False
@@ -546,8 +575,10 @@ class UIAExtractor:
         if button.is_chrome or button.role != "btn" or not button.name:
             return False
         try:
-            return self._executor.submit(invoke).result(timeout=1)
-        except (OSError, AttributeError, ValueError, FutureTimeout):
+            return self._executor.submit(invoke).result(timeout=1.0)
+        except FutureTimeout:
+            return None
+        except (OSError, AttributeError, ValueError):
             return False
 
     def focus_element(self, window: WindowInfo, target: UIElement, aborted) -> bool:

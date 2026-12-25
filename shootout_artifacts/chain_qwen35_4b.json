@@ -1,0 +1,51 @@
+{
+  "suite": "live_speculative_youtube_chain",
+  "model": "Qwen3.5-4B-Q4_K_M.gguf",
+  "direct_resolver": false,
+  "turns_passed": 3,
+  "turns_total": 3,
+  "post_speech_wall_s": 15.76,
+  "turns": [
+    {
+      "turn": 1,
+      "name": "Speculative_Chrome_YouTube_Cleetus",
+      "prompt": "Open Google Chrome, go to YouTube, and play the newest Cleetus McFarland video",
+      "passed": true,
+      "speculative_actions": [
+        "open_url:Opened https://www.youtube.com in chrome (15ms)"
+      ],
+      "speculative_ms": 465.2,
+      "post_speech_s": 11.42,
+      "steps": 10,
+      "vision_steps": 10,
+      "avg_reaction_ms": 1024.5,
+      "detail": "proc=chrome.exe, title=\"(18) Cleetus McFarland on Toxic Fans, What Leroy's Worth, Drag Racing Drama and NASCAR - YouTube - Google Chrome\", url=''"
+    },
+    {
+      "turn": 2,
+      "name": "FollowUp_Close_It_Out",
+      "prompt": "Alright close it out",
+      "passed": true,
+      "speculative_actions": [],
+      "speculative_ms": 0.0,
+      "post_speech_s": 1.35,
+      "steps": 2,
+      "vision_steps": 1,
+      "avg_reaction_ms": 513.4,
+      "detail": "before=\"(18) Cleetus McFarland on Toxic Fans, What Leroy's Worth, Drag Racing Drama and NASCAR - YouTube - Google Chrome\" -> after='Antigravity'"
+    },
+    {
+      "turn": 3,
+      "name": "Chained_Calculator_Percent",
+      "prompt": "Now open Calculator, figure out what 18 percent of 475 is, and copy the answer.",
+      "passed": true,
+      "speculative_actions": [],
+      "speculative_ms": 0.0,
+      "post_speech_s": 2.99,
+      "steps": 3,
+      "vision_steps": 1,
+      "avg_reaction_ms": 721.1,
+      "detail": "clipboard='85.5'"
+    }
+  ]
+}
