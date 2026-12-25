@@ -254,6 +254,11 @@ def is_dodge(reply: str) -> bool:
     return bool(_DODGE_RE.match(reply))
 
 
+def plain_step(step: str) -> str:
+    """Drop the internal labels: 'Click #6 [btn] "Send"' reads better as 'Click "Send"'."""
+    return re.sub(r"(?:#\d+ )?\[\w+\] |#\d+ ", "", step).rstrip(".")
+
+
 def is_echo(heard: str, spoken: str) -> bool:
     """True when the microphone picked up Freefall's own voice rather than the person."""
     h, s = _plain(heard).split(), Counter(_plain(spoken).split())

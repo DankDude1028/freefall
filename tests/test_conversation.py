@@ -352,3 +352,27 @@ def test_replacing_does_not_guess_between_equal_boxes(monkeypatch):
     h = setup(monkeypatch, [[{"op": "replace_text", "find": "0", "replace": "5"}]], element(1, "Adults", "input", value="0"), element(2, "Children", "input", value="0"))
     run(h.agent, "replace 0 with 5")
     assert all(c.args[0]["op"] == "replace_text" for c in h.agent._dispatch_action.call_args_list)
+
+
+def test_an_approved_send_is_never_asked_for_or_sent_twice(monkeypatch):
+    send = {"op": "click_id", "id": 1}
+    h = setup(monkeypatch, [[send]] * 6, element(1, "Send message"), title=("Chat - Chrome", "chrome.exe"))
+    monkeypatch.setattr("freefall.agent.loop.focus_window_by_hwnd", Mock())
+    monkeypatch.setattr("freefall.agent.loop.compute_frame_diff", lambda *_a, **_k: SimpleNamespace(changed=True, changed_ratio=1.0, mean_abs_diff=9.0))
+    asked = []
+    h.agent._cb.on_confirm_needed = lambda risk: (asked.append(risk), h.agent.resolve_confirmation(True))
+    run(h.agent, "send the message")
+    assert len(asked) == 1 and h.agent._dispatch_action.call_count == 1
+    assert h.finals[-1]["outcome"] == Outcome.INPUT_SENT.value
+
+
+def test_typing_something_new_may_be_sent_again(monkeypatch):
+    send = {"op": "click_id", "id": 1}
+    type_it = {"op": "type_id", "id": 2, "text": "second"}
+    h = setup(monkeypatch, [[send], [type_it], [send], [{"op": "done"}]], element(1, "Send message"), element(2, "Message", "input"), title=("Chat - Chrome", "chrome.exe"))
+    monkeypatch.setattr("freefall.agent.loop.focus_window_by_hwnd", Mock())
+    monkeypatch.setattr("freefall.agent.loop.compute_frame_diff", lambda *_a, **_k: SimpleNamespace(changed=True, changed_ratio=1.0, mean_abs_diff=9.0))
+    asked = []
+    h.agent._cb.on_confirm_needed = lambda risk: (asked.append(risk), h.agent.resolve_confirmation(True))
+    run(h.agent, "send the message, then send second")
+    assert len(asked) == 2 and h.agent._dispatch_action.call_count == 3

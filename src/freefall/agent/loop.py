@@ -301,11 +301,6 @@ def stable_after_scroll(before, after, action):
     return True
 
 
-def _plain_step(step: str) -> str:
-    """Drop the internal labels: 'Click #6 [btn] "Send"' reads better as 'Click "Send"'."""
-    return re.sub(r"(?:#\d+ )?\[\w+\] |#\d+ ", "", step).rstrip(".")
-
-
 def _field_for(find: str, snap):
     """The one form box holding `find`, or named `find`. None when it is not clear which."""
     want = find.strip().casefold()
@@ -561,9 +556,9 @@ class AgentController:
             answer = talk.approval_answer(cleaned)
             if answer == "question":
                 risk = self._pending_risk
-                about = f"{risk.reason}. {_plain_step(risk.action_summary)}." if risk else "I need your approval first."
+                about = f"{risk.reason}. {talk.plain_step(risk.action_summary)}." if risk else "I need your approval first."
                 if risk and self._latest_step:
-                    about += f" Just before this: {_plain_step(self._latest_step)}."
+                    about += f" Just before this: {talk.plain_step(self._latest_step)}."
                 self._tell(f"{about} Say yes to go ahead, no to cancel, or tell me what to change.")
                 return
             if answer == "change":
@@ -617,7 +612,7 @@ class AgentController:
     def _status_line(self) -> str:
         if self._paused:
             return "I'm here, and paused. Press Continue or say continue when you're ready."
-        step = f" Last step: {_plain_step(self._latest_step)}." if self._latest_step else ""
+        step = f" Last step: {talk.plain_step(self._latest_step)}." if self._latest_step else ""
         return f"Yes, still working on it.{step}"
 
     def resolve_confirmation(self, approved: bool) -> None:
@@ -812,6 +807,8 @@ class AgentController:
         looked_up = 0
         question_nudges = 0
         idle_steps = 0
+        approved_once = approved_now = ""  # the risky step the user already said yes to, while it is still the last thing done
+        approved_repeats = 0
         base_goal = goal  # the task without the latest live message, in case that message was only talk
         self._latest_step = ""
         self._cb.on_clear_marks()
@@ -906,6 +903,7 @@ class AgentController:
                         current_goal = f"{current_goal} (Updated: {steering_note})"
                         guide = guide and bool(_GUIDE_RE.match(steering_note))
                         question = talk.is_question(steering_note)
+                        approved_once, approved_repeats = "", 0  # "send it again" is a new request, and asks again
                         self._current_goal = current_goal
                 self._batch_cancel.clear()
 
@@ -1699,6 +1697,24 @@ class AgentController:
                         judged = {**action, "x2": dx, "y2": dy, "normalized": False}
                     risk = assess_action_risk(judged, bundle.uia, self._cfg.safety, resolved_xy=resolved_xy)
 
+                    approved_now = ""
+                    if risk.requires_confirm and approved_once == risk.action_summary:
+                        # Approved, done, and nothing has happened since. Asking again invites sending it twice.
+                        approved_repeats += 1
+                        self._cb.on_log("system", f"Not repeated: {risk.action_summary}")
+                        if approved_repeats < 2:
+                            history.append(
+                                f"{risk.action_summary} was approved and is ALREADY DONE. Do not do it again. "
+                                'Do whatever else GOAL still needs, or emit {"op":"done"} if nothing is left.'
+                            )
+                            executed_in_step += 1
+                            break
+                        final_outcome = Outcome.INPUT_SENT
+                        final_summary = f"{talk.plain_step(risk.action_summary)}: done once, not repeated"
+                        self._cb.on_log("done", final_summary)
+                        self._cb.on_state("idle", final_summary)
+                        task_finished = True
+                        break
                     if risk.requires_confirm:
                         self._monitor.set_agent_acting(False)
                         self._pending_risk = risk
@@ -1740,7 +1756,8 @@ class AgentController:
                                 self._cb.on_state("idle", final_summary)
                                 task_finished = True
                                 break
-                        self._cb.on_state("acting", risk.action_summary)
+                        self._cb.on_state("acting", talk.plain_step(risk.action_summary))
+                        approved_now = risk.action_summary
                         await self._wait_mouse_still()  # the hand that clicked Approve is still on the mouse
                         self._monitor.set_agent_acting(True)
 
@@ -1845,6 +1862,7 @@ class AgentController:
                     self._cb.on_log("action" if ok else "warn", note)
                     if ok:
                         self._latest_step = note[:80]
+                        approved_once = approved_now
                     mission_items.append(
                         {
                             "title": note[:62],

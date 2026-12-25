@@ -52,7 +52,7 @@ On the RTX 4070 Ti, one machine, small samples. Latest run listed, not the best 
 | YouTube chain | 2 of 3 |
 | Browser arena, one run each | Freefall 23.3 s, Skydive 25.7 s |
 
-The task results predate the December 25 engine and interface changes and need a fresh run. The OSWorld-style set is our own and is not the official OSWorld benchmark.
+On December 25, after the engine and interface changes, the first six OSWorld-style tasks passed 6 of 6 twice in a row on the real desktop. The other results predate those changes and need a fresh run. The OSWorld-style set is our own and is not the official OSWorld benchmark.
 
 ## Commands
 

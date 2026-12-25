@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget,
 )
 
+from freefall.agent.talk import plain_step
 from freefall.agent.safety import RiskAssessment
 from freefall.config import FreefallConfig
 from freefall.ui import theme
@@ -570,6 +571,8 @@ class CommandHUD(QWidget):
         was = self._state
         self._state = {"override": "idle"}.get(state, state)
         if state != "confirm":
+            if self._confirm_open:
+                self._clear_reply()  # it was about the approval, which has now been answered
             self._confirm_open = False
         if state == "acting":
             if was == "idle":
@@ -626,7 +629,7 @@ class CommandHUD(QWidget):
             return
         self._clear_reply()
         if outcome == "verified" and evidence:
-            self._say(f"{detail}. {'. '.join(evidence[:2])}")
+            self._say(f"{detail.rstrip('.')}. {'. '.join(evidence[:2])}")
         elif outcome in ("failed", "blocked", "step_limit"):
             self._say(detail, "warn")
         else:
@@ -643,7 +646,7 @@ class CommandHUD(QWidget):
         self._state = "confirm"
         self._confirm_open = True
         self._confirm_title.setText(risk.reason)
-        self._confirm_what.setText(risk.action_summary)
+        self._confirm_what.setText(plain_step(risk.action_summary))
         self._approve.setText(_APPROVE.get(risk.category, "Allow"))
         limit = self._cfg.safety.confirm_timeout_seconds
         self._confirm_deadline = time.monotonic() + limit if limit > 0 else 0.0
