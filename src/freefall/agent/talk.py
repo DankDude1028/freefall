@@ -232,6 +232,10 @@ def claims_action(reply: str) -> bool:
     return bool(_CLAIM_RE.search(reply))
 
 
+def says_finished(reply: str) -> bool:
+    return bool(re.search(r"\b(?:task|goal|request)\b.{0,40}\b(?:complete|completed|done|finished)\b|\balready (?:been )?\w+ed\b", reply, re.I))
+
+
 def offers_to_search(reply: str) -> bool:
     """"I can look that up for you" is not an answer. Freefall should just look it up."""
     return bool(_OFFER_RE.search(reply))

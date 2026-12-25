@@ -213,8 +213,10 @@ def test_chatter_mid_task_is_answered_and_the_task_carries_on(monkeypatch):
 def test_questions_and_corrections_while_waiting_for_approval(monkeypatch):
     h = setup(monkeypatch, [])
     h.agent._awaiting_confirm = True
-    h.agent._pending_risk = SimpleNamespace(reason="This sends a message", action_summary="Click Send")
+    h.agent._pending_risk = SimpleNamespace(reason="This sends a message", action_summary='Click #6 [btn] "Send"')
+    h.agent._latest_step = 'Type "See you at 4" into [input] "Message"'
     h.agent.submit_command("what will you send?")
+    assert 'Click "Send"' in replies(h)[0] and "See you at 4" in replies(h)[0] and "[" not in replies(h)[0]
     assert h.agent._awaiting_confirm and "This sends a message" in replies(h)[0]
     h.agent.submit_command("no, make it 5pm")
     assert not h.agent._awaiting_confirm and not h.agent._confirm_approved and h.agent._pending_steering == "no, make it 5pm"
@@ -333,3 +335,20 @@ def test_admin_window_is_explained_and_left_alone(monkeypatch):
 
 def test_lock_screen():
     assert "locked" in win32_utils.window_blocks_input(SimpleNamespace(process_name="LockApp.exe", hwnd=0, title=""))
+
+
+# ---------- found on the real desktop
+
+
+@pytest.mark.parametrize("find", ["999", "GPU Cost"])
+def test_replacing_a_value_on_a_form_types_in_that_box(monkeypatch, find):
+    h = setup(monkeypatch, [[{"op": "replace_text", "find": find, "replace": "799"}], [{"op": "done"}]],
+              element(1, "GPU Cost", "input", value="999"), element(2, "RAM Cost", "input", value="120"), title=("Budget - Chrome", "chrome.exe"))
+    run(h.agent, "replace GPU Cost with 799")
+    assert h.agent._dispatch_action.call_args_list[0].args[0] == {"op": "type_id", "id": 1, "text": "799", "clear": True}
+
+
+def test_replacing_does_not_guess_between_equal_boxes(monkeypatch):
+    h = setup(monkeypatch, [[{"op": "replace_text", "find": "0", "replace": "5"}]], element(1, "Adults", "input", value="0"), element(2, "Children", "input", value="0"))
+    run(h.agent, "replace 0 with 5")
+    assert all(c.args[0]["op"] == "replace_text" for c in h.agent._dispatch_action.call_args_list)

@@ -301,6 +301,27 @@ def stable_after_scroll(before, after, action):
     return True
 
 
+def _plain_step(step: str) -> str:
+    """Drop the internal labels: 'Click #6 [btn] "Send"' reads better as 'Click "Send"'."""
+    return re.sub(r"(?:#\d+ )?\[\w+\] |#\d+ ", "", step).rstrip(".")
+
+
+def _field_for(find: str, snap):
+    """The one form box holding `find`, or named `find`. None when it is not clear which."""
+    want = find.strip().casefold()
+    if not want:
+        return None
+    boxes = [e for e in snap.elements if e.role == "input" and not e.is_chrome]
+    for match in (
+        [e for e in boxes if (e.value or "").strip().casefold() == want],
+        [e for e in boxes if e.name.strip().casefold() == want],
+        [e for e in boxes if e.name and e.name.strip().casefold() in want],
+    ):
+        if match:
+            return match[0] if len(match) == 1 else None
+    return None
+
+
 class AgentController:
     """Runs the async agent loop on a dedicated background thread for 60 FPS UI responsiveness."""
 
@@ -540,7 +561,9 @@ class AgentController:
             answer = talk.approval_answer(cleaned)
             if answer == "question":
                 risk = self._pending_risk
-                about = f"{risk.reason}. {risk.action_summary}." if risk else "I need your approval first."
+                about = f"{risk.reason}. {_plain_step(risk.action_summary)}." if risk else "I need your approval first."
+                if risk and self._latest_step:
+                    about += f" Just before this: {_plain_step(self._latest_step)}."
                 self._tell(f"{about} Say yes to go ahead, no to cancel, or tell me what to change.")
                 return
             if answer == "change":
@@ -594,7 +617,7 @@ class AgentController:
     def _status_line(self) -> str:
         if self._paused:
             return "I'm here, and paused. Press Continue or say continue when you're ready."
-        step = f" Last step: {self._latest_step}." if self._latest_step else ""
+        step = f" Last step: {_plain_step(self._latest_step)}." if self._latest_step else ""
         return f"Yes, still working on it.{step}"
 
     def resolve_confirmation(self, approved: bool) -> None:
@@ -1206,6 +1229,12 @@ class AgentController:
                     elif op == "type" and "id" in action:
                         op = "type_id"
                         action = {**action, "op": "type_id"}
+                    elif op == "replace_text" and _editable_doc(bundle.uia) is None:
+                        # "Replace GPU Cost with 799" on a form means that box, not text in a document.
+                        box = _field_for(str(action.get("find", "")), bundle.uia)
+                        if box is not None:
+                            op = "type_id"
+                            action = {"op": "type_id", "id": box.id, "text": str(action.get("replace", "")), "clear": True}
 
                     # Guard 1: if a small model puts a modifier hotkey chord (e.g. "ctrl+end", "ctrl+home", "ctrl+h")
                     # inside type/type_id when NOT explicitly quoted as literal text in GOAL, execute as real hotkey.
@@ -1250,7 +1279,7 @@ class AgentController:
                             question = False
                             executed_in_step += 1
                             break
-                        if talk.claims_action(msg):
+                        if talk.claims_action(msg) or (records and talk.says_finished(msg)):
                             if records and not talk.is_question(current_goal):
                                 # A claim that work is finished gets the same check as "done".
                                 action = {"op": "done", "summary": msg}
@@ -2132,7 +2161,7 @@ class AgentController:
         if not find or find == new:
             return False, "replace_text needs the exact current text and a different replacement"
         if window is None or doc is None:
-            return False, "No editable document is open here"
+            return False, 'No document is open here. To change an [input], use {"op":"type_id","id":N,"text":"new value","clear":true}'
         before = self._uia.read_document(window, doc)
         if not isinstance(before, str):
             return False, "This editor cannot be read directly. Use ctrl+h instead"
