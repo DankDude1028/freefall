@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Freefall</string>
+    <string name="accessibility_service_label">Freefall On-Device Agent</string>
+    <string name="accessibility_service_description">Allows Freefall to inspect on-screen UI elements locally on your Snapdragon NPU, perform taps/typing/scrolling across apps when commanded, and immediately abort on physical touch override.</string>
+</resources>

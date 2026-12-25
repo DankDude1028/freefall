@@ -1,0 +1,3 @@
+-keep class com.geniex.sdk.** { *; }
+-keep class com.foldharness.app.harness.** { *; }
+-keep class com.foldharness.app.data.** { *; }
