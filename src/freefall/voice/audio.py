@@ -83,6 +83,11 @@ class VoicePipeline:
     def mode(self) -> str:
         return self._mode
 
+    @property
+    def is_push_to_talk(self) -> bool:
+        """True while the talk key is held, or whenever always-listening is off."""
+        return self._ptt_recording or self._mode == "ptt"
+
     def toggle_mode(self) -> str:
         with self._lock:
             self._mode = "hands_free" if self._mode == "ptt" else "ptt"

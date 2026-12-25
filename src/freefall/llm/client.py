@@ -385,6 +385,7 @@ class LocalLLMClient:
         user_prompt: str,
         image_data_uri: str | None = None,
         metrics: StreamMetrics | None = None,
+        earlier: list[dict[str, str]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream chat completion tokens and yield parsed action dicts the instant each JSON closes."""
         if self._active_model is None:
@@ -408,6 +409,7 @@ class LocalLLMClient:
             "model": self._active_model.id,
             "messages": [
                 {"role": "system", "content": system_prompt},
+                *(earlier or []),
                 {"role": "user", "content": user_content},
             ],
             "temperature": self._cfg.temperature,
@@ -461,7 +463,7 @@ class LocalLLMClient:
                             metrics.action_count += 1
                         yield action
 
-                for action in parser.finish():
+                for action in parser.finish() or parser.rescue_reply():
                     if metrics is not None:
                         if metrics.ttfa_ms == 0.0:
                             metrics.ttfa_ms = (time.perf_counter() - t0) * 1000.0

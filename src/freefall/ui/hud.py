@@ -117,6 +117,7 @@ class CommandHUD(QWidget):
         on_menu: Callable[[QPointF], None],
         memory=None,
         voice_available: bool = True,
+        last_touched: Callable[[], float] = lambda: 0.0,
     ) -> None:
         super().__init__()
         self._cfg = cfg
@@ -127,6 +128,9 @@ class CommandHUD(QWidget):
         self._on_menu = on_menu
         self._memory = memory
         self._voice_available = voice_available
+        self._last_touched = last_touched
+        self._asking = False
+        self._sent_at = 0.0
 
         self._state = "idle"
         self._listening = False
@@ -196,6 +200,16 @@ class CommandHUD(QWidget):
         line.addWidget(self._more, 0, Qt.AlignmentFlag.AlignTop)
         root.addWidget(self._line)
 
+        # What Freefall says to you. Bigger than status text, and you can select and copy it.
+        self._reply = QLabel(objectName="reply")
+        self._reply.setFont(theme.font(15))
+        self._reply.setWordWrap(True)
+        self._reply.setTextFormat(Qt.TextFormat.PlainText)
+        self._reply.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._reply.setCursor(Qt.CursorShape.IBeamCursor)
+        self._reply.setContentsMargins(18, 0, 18, 14)
+        root.addWidget(self._reply)
+
         self._steps_box = QWidget()
         steps = QVBoxLayout(self._steps_box)
         steps.setContentsMargins(18, 0, 18, 12)
@@ -232,7 +246,7 @@ class CommandHUD(QWidget):
         grid.addWidget(self._approve, 3, 2)
         root.addWidget(self._confirm)
 
-        for w in (self._line, self._steps_box, self._confirm):
+        for w in (self._line, self._reply, self._steps_box, self._confirm):
             w.setFixedWidth(WIDTH)
 
         # Watches which app you were in, so typing here never steals the task's target window.
@@ -268,6 +282,7 @@ class CommandHUD(QWidget):
         self.setStyleSheet(f"""
             QLabel {{ background: transparent; color: {c.text}; }}
             #status {{ color: {c.secondary}; }}
+            #reply {{ color: {c.text}; selection-background-color: {c.accent}; selection-color: {c.accent_ink}; }}
             #hint {{ color: {c.muted}; }}
             #field {{ background: transparent; border: none; color: {c.text}; padding: 0 4px; min-height: 32px;
                 selection-background-color: {c.accent}; selection-color: {c.accent_ink}; }}
@@ -333,14 +348,16 @@ class CommandHUD(QWidget):
         self._go.setToolTip(go_tip)
         self._go.setAccessibleName(go_tip)
         self._input.setPlaceholderText(
-            "Listening" if self._listening and not busy else "Change or add something" if busy else "Ask Freefall"
+            "Your answer" if self._asking and not busy else "Listening" if self._listening and not busy else "Change or add something" if busy else "Ask Freefall"
         )
         self._continue.setVisible(self._state == "paused")
         self._more.setVisible(bool(self._steps.items) and not self._confirm_open)
         self._more.setIcon(theme.icon("up" if self._show_steps else "down", c.muted))
         self._more.setToolTip("Hide steps" if self._show_steps else "Show steps")
         self._more.setAccessibleName(self._more.toolTip())
-        self._line.setVisible(bool(self._text.text()) and not self._confirm_open)
+        talking = bool(self._reply.text())
+        self._line.setVisible(bool(self._text.text()) and not self._confirm_open and not (talking and not busy))
+        self._reply.setVisible(talking)
         self._steps_box.setVisible(self._show_steps and bool(self._steps.items) and not self._confirm_open)
         self._confirm.setVisible(self._confirm_open)
         self.adjustSize()
@@ -352,8 +369,42 @@ class CommandHUD(QWidget):
         self._text.setStyleSheet(f"color: {getattr(self._c, tone)};" if tone else "")
         self._sync()
 
+    def show_reply(self, text: str, asking: bool = False) -> None:
+        """Freefall is talking: answer on screen, long enough to read. A question stays until answered."""
+        text = " ".join(text.split())
+        if not text:
+            return
+        self._asking = asking
+        self._reply.setText(text[:900] + ("…" if len(text) > 900 else ""))
+        self._reply.setAccessibleName(text)
+        if not self.isVisible():
+            self.show()
+        self._fold.stop()
+        self._sync()
+        if self._state == "idle":
+            self._after_reply(text)
+
+    def _after_reply(self, text: str) -> None:
+        if not self._asking:
+            self._fold.start(max(12000, 380 * len(text.split())))
+        # In a typed conversation, put the caret back so you can just keep typing. Skip it if you have
+        # clicked or typed anywhere else since, because then you have moved on.
+        if self._sent_at and time.perf_counter() - self._sent_at < 6 and self._last_touched() <= self._sent_at:
+            self._sent_at = 0.0
+            self.raise_()
+            focus_window_by_hwnd(int(self.winId()))
+            self.activateWindow()
+            self._input.setFocus()
+
+    def _clear_reply(self) -> None:
+        self._asking = False
+        self._reply.setText("")
+
     def _fold_result(self) -> None:
-        if self._state == "idle" and not self.underMouse():
+        if self._state == "idle" and (self._reply.hasSelectedText() or self._input.text()):
+            self._fold.start(4000)
+        elif self._state == "idle" and not self.underMouse():
+            self._clear_reply()
             self._show_steps = False
             self._steps.set_items([])
             self._say("")
@@ -470,6 +521,7 @@ class CommandHUD(QWidget):
         if not text:
             return
         self._input.clear()
+        self._sent_at = time.perf_counter()
         if not self._history or self._history[-1] != text:
             self._history = (self._history + [text])[-50:]
         self._hist_idx = len(self._history)
@@ -521,6 +573,7 @@ class CommandHUD(QWidget):
             self._confirm_open = False
         if state == "acting":
             if was == "idle":
+                self._clear_reply()
                 self._steps.set_items([])
                 self._show_steps = False
             if not self.isVisible():
@@ -566,6 +619,12 @@ class CommandHUD(QWidget):
         evidence = payload.get("evidence") or []
         detail = str(payload.get("detail", ""))
         outcome = payload.get("outcome", "")
+        if outcome in ("answered", "needs_clarification"):
+            self._text.setText("")
+            self._steps.set_items(items if outcome == "answered" and len(items) > 1 else [])
+            self.show_reply(detail, asking=outcome == "needs_clarification")
+            return
+        self._clear_reply()
         if outcome == "verified" and evidence:
             self._say(f"{detail}. {'. '.join(evidence[:2])}")
         elif outcome in ("failed", "blocked", "step_limit"):

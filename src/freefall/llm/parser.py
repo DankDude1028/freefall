@@ -74,6 +74,22 @@ class IncrementalActionParser:
             actions.extend(self._normalize_obj(obj))
         return actions
 
+    def rescue_reply(self) -> list[dict[str, Any]]:
+        """Nothing parsed. If the model answered in plain prose, or was cut off mid-reply, keep its words."""
+        if self._emitted_count:
+            return []
+        raw = _THINK_TAG_RE.sub("", self.raw_text).strip()
+        cut = re.search(r'"op"\s*:\s*"(?:reply|say)"\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)', raw, re.S)
+        if cut:
+            text = re.sub(r"\\(.)", lambda m: "\n" if m[1] == "n" else m[1], cut[1]).strip()
+            end = max(text.rfind(c) for c in ".!?")
+            text = text[: end + 1] if end > 20 else text
+        elif "{" in raw or "<think" in raw.lower():
+            return []
+        else:
+            text = raw.strip("`* \n")
+        return [{"op": "reply", "text": text}] if len(text) > 1 else []
+
     def _extract_objects_from_buffer(self, text: str, partial_ok: bool) -> list[dict[str, Any]]:
         extracted, _ = self._scan_json_objects(text)
         out: list[dict[str, Any]] = []
@@ -119,7 +135,7 @@ class IncrementalActionParser:
                         if depth == 0:
                             candidate = text[obj_start : i + 1]
                             try:
-                                parsed = json.loads(candidate)
+                                parsed = json.loads(candidate, strict=False)
                                 if isinstance(parsed, dict):
                                     objects.append(parsed)
                             except json.JSONDecodeError:

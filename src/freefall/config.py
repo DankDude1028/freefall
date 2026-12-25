@@ -116,6 +116,11 @@ class MemoryConfig(BaseModel):
     path: str = ""
 
 
+class WebConfig(BaseModel):
+    # Lets Freefall look up live facts to answer a question. Only the search words leave the PC.
+    enabled: bool = True
+
+
 class FreefallConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     speed: SpeedConfig = Field(default_factory=SpeedConfig)
@@ -125,6 +130,7 @@ class FreefallConfig(BaseModel):
     ui: UIConfig = Field(default_factory=UIConfig)
     planner: PlannerConfig = Field(default_factory=PlannerConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    web: WebConfig = Field(default_factory=WebConfig)
 
 
 def default_config_path() -> Path:

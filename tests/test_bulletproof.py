@@ -420,7 +420,7 @@ def test_uia_checkbox_state_and_session_turns_prompt():
         recent_history=[],
         session_turns=['Turn: "Open YouTube and play Cleetus" -> window "Cleetus - YouTube (chrome.exe)" (done)'],
     )
-    assert "PRIOR_SESSION_TURNS" in msg
+    assert "CONVERSATION" in msg
     assert "Cleetus - YouTube" in msg
     assert "ctrl+w" in SYSTEM_PROMPT_IMPORT_CHECK()
 
@@ -479,9 +479,12 @@ def test_astra_audit_regressions_negation_invoke_timeout_and_word_confirm():
     ctrl = AgentController(cfg, Mock(), uia, executor, HardwareSafetyMonitor())
     ctrl._awaiting_confirm = True
     ctrl._confirm_approved = True
-    ctrl.submit_command("open notepad")
-    assert ctrl._awaiting_confirm is True  # Not falsely cancelled by "no" inside "notepad"!
+    ctrl.submit_command("open notepad")  # a new instruction never approves, and is kept as the next step
+    assert ctrl._confirm_approved is False and ctrl._pending_steering == "open notepad"
+    ctrl._pending_steering = None
+    ctrl._awaiting_confirm = ctrl._confirm_approved = True
     ctrl.submit_command("no cancel")
+    assert ctrl._pending_steering is None
     assert ctrl._awaiting_confirm is False and ctrl._confirm_approved is False
 
     # 3. UIA invoke_button returning None (uncertain timeout) NEVER falls through to duplicate physical click

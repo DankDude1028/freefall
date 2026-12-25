@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 
 
 class LocalTTS:
@@ -19,6 +20,20 @@ class LocalTTS:
         self._queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._running = False
+        self._last_text = ""
+        self._speaking = False
+        self._quiet_since = 0.0
+
+    def heard_itself(self, transcript: str) -> bool:
+        """True when a transcript is this voice coming back through the microphone."""
+        from freefall.agent.talk import is_echo
+
+        recent = self._speaking or time.perf_counter() - self._quiet_since < 2.0
+        return bool(recent and self._last_text and is_echo(transcript, self._last_text))
+
+    @property
+    def is_speaking(self) -> bool:
+        return self._speaking
 
     @property
     def enabled(self) -> bool:
@@ -52,7 +67,13 @@ class LocalTTS:
             return
         if not self._running:
             self.start()
-        self._queue.put(("speak", text.strip()[:220]))
+        text = " ".join(text.split())
+        if len(text) > 420:  # long answers are easier to read than to sit through
+            cut = max(text.rfind(c, 0, 420) for c in ".!?")
+            text = text[: cut + 1] if cut > 80 else text[:420]
+        self._last_text = text
+        self._speaking = True
+        self._queue.put(("speak", text))
 
     def stop_speaking(self) -> None:
         """Immediately cut off any active speech (used on barge-in, PTT press, or human override)."""
@@ -80,7 +101,17 @@ class LocalTTS:
             voice = None
 
         while True:
-            cmd, text = self._queue.get()
+            try:
+                cmd, text = self._queue.get(timeout=0.1 if self._speaking else None)
+            except queue.Empty:
+                try:
+                    done = voice is None or voice.Status.RunningState != 2
+                except Exception:
+                    done = True
+                if done:
+                    self._speaking = False
+                    self._quiet_since = time.perf_counter()
+                continue
             if cmd == "quit":
                 if voice is not None:
                     try:
@@ -92,6 +123,9 @@ class LocalTTS:
                 continue
             try:
                 if cmd == "purge":
+                    if self._speaking:
+                        self._speaking = False
+                        self._quiet_since = time.perf_counter()
                     voice.Speak("", self.SVSFlagsAsync | self.SVSFPurgeBeforeSpeak)
                 elif cmd == "speak" and self._enabled:
                     voice.Speak(text, self.SVSFlagsAsync | self.SVSFPurgeBeforeSpeak)

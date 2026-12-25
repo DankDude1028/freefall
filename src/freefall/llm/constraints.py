@@ -32,6 +32,8 @@ op-body ::=
   | "\"wait\""          ws "," ws "\"ms\"" ws ":" ws integer
   | "\"look\""          opt-reason
   | "\"think\""         ws "," ws "\"thought\"" ws ":" ws string
+  | "\"lookup\""        ws "," ws "\"query\"" ws ":" ws string
+  | "\"reply\""         ws "," ws "\"text\"" ws ":" ws string
   | "\"say\""           ws "," ws "\"text\"" ws ":" ws string
   | "\"ask\""           ws "," ws "\"question\"" ws ":" ws string
   | "\"done\""          opt-summary

@@ -61,12 +61,21 @@ def confirm(h):
 def done(h):
     acting(h); h.set_state("idle", "Dark mode is on")
     h.update_mission({"status": "done", "outcome": "verified", "detail": "Dark mode is on", "evidence": ['"Dark mode" is on'], "items": STEPS})
+def reply(h):
+    h.set_state("acting", "are you there?"); h.set_state("idle", "")
+    h.update_mission({"status": "done", "outcome": "answered", "detail": "Yes, I'm here. What do you need?", "items": []})
+def question(h):
+    h.set_state("acting", "delete it"); h.set_state("idle", "")
+    h.update_mission({"status": "warn", "outcome": "needs_clarification", "detail": "Which one, the invoice from Dana or the lunch note from Sam?", "items": []})
+def looked_up(h):
+    h.set_state("acting", "do I need an umbrella"); h.set_state("idle", "")
+    h.update_mission({"status": "done", "outcome": "answered", "detail": "Probably. It's 61° and cloudy now, with a 70% chance of rain this afternoon. (from open-meteo.com)", "items": []})
 def unsure(h):
     acting(h); h.set_state("idle", "")
     h.update_mission({"status": "done", "outcome": "reported", "detail": "Finished, but nothing on screen confirms it", "items": STEPS})
 
 
-STATES = [idle, typing, listening, acting, steps, paused, confirm, done, unsure]
+STATES = [idle, typing, listening, acting, steps, paused, confirm, done, unsure, reply, question, looked_up]
 
 
 def grab(widget) -> QImage:
@@ -108,12 +117,13 @@ for name, colors, back in (("dark", theme.DARK, "#5b6b7a"), ("light", theme.LIGH
         speed="fast", spoken_replies=True, sounds=True, always_listen=False, voice_available=True, plan_ahead=True,
         instructions="", on_speed=noop, on_spoken_replies=noop, on_sounds=noop, on_always_listen=noop,
         on_plan_ahead=noop, on_instructions=noop, on_model=noop,
+        web_lookup=True, on_web_lookup=noop,
     )
     win.set_models([
         {"id": "a", "name": "gemma-4-E4B-it-Q4_0", "size_gb": 5.4, "has_vision": True},
         {"id": "b", "name": "Qwen3.5-4B-Q4_K_M", "size_gb": 3.2, "has_vision": True},
     ], "gemma-4-E4B-it-Q4_0.gguf")
-    win.resize(480, 860)
+    win.resize(480, 960)
     win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     win.show()
     app.processEvents()

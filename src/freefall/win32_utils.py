@@ -156,6 +156,55 @@ def make_window_clickthrough(hwnd: int) -> None:
     set_long(int(hwnd), GWL_EXSTYLE, new_style)
 
 
+_blocked_pids: dict[int, bool] = {}
+
+
+def window_blocks_input(window) -> str:
+    """Why Windows will refuse our clicks and keys in this window, in plain words, or "" when it will not."""
+    if window is None:
+        return ""
+    if window.process_name.lower() in ("lockapp.exe", "logonui.exe"):
+        return "The PC is locked, so I can't use it. Sign in and ask again"
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(wintypes.HWND(window.hwnd), ctypes.byref(pid))
+    if not pid.value or pid.value == kernel32.GetCurrentProcessId():
+        return ""
+    if pid.value not in _blocked_pids:
+        if len(_blocked_pids) > 256:
+            _blocked_pids.clear()
+        _blocked_pids[pid.value] = _is_elevated(pid.value) and not ctypes.windll.shell32.IsUserAnAdmin()
+    if _blocked_pids[pid.value]:
+        name = window.title.split(" - ")[-1].strip()[:40] or window.process_name
+        return f"{name} is running as administrator, so Windows won't let me control it"
+    return ""
+
+
+def _is_elevated(pid: int) -> bool:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    process = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return False
+    token = wintypes.HANDLE()
+    try:
+        if not adv.OpenProcessToken(process, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+            return ctypes.get_last_error() == 5  # access denied: a higher-privilege process
+        elevated, size = wintypes.DWORD(), wintypes.DWORD()
+        ok = adv.GetTokenInformation(token, 20, ctypes.byref(elevated), ctypes.sizeof(elevated), ctypes.byref(size))
+        return bool(ok and elevated.value)
+    finally:
+        if token:
+            k32.CloseHandle(token)
+        k32.CloseHandle(process)
+
+
 def floating_window_at(x: int, y: int) -> bool:
     """True when another program's always-on-top window catches clicks at this screen point."""
     user32.WindowFromPoint.argtypes = [wintypes.POINT]

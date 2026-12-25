@@ -69,6 +69,7 @@ class SettingsWindow(QWidget):
         voice_available: bool,
         plan_ahead: bool,
         instructions: str,
+        web_lookup: bool,
         on_speed: Callable[[str], None],
         on_spoken_replies: Callable[[bool], None],
         on_sounds: Callable[[bool], None],
@@ -76,6 +77,7 @@ class SettingsWindow(QWidget):
         on_plan_ahead: Callable[[bool], None],
         on_instructions: Callable[[str], None],
         on_model: Callable[[str], None],
+        on_web_lookup: Callable[[bool], None],
     ) -> None:
         super().__init__()
         self._c = theme.palette()
@@ -125,6 +127,13 @@ class SettingsWindow(QWidget):
             self.listen_switch.setEnabled(False)
         self.speak_switch = self._switch_row(col, "Spoken replies", "", spoken_replies, on_spoken_replies)
         self.sound_switch = self._switch_row(col, "Sounds", "", sounds, on_sounds)
+
+        # Web
+        col.addSpacing(16)
+        col.addWidget(self._heading("Web"))
+        self.web_switch = self._switch_row(
+            col, "Look things up", "Sends only the search words, never your screen", web_lookup, on_web_lookup
+        )
 
         # Instructions
         col.addSpacing(16)

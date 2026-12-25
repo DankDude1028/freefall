@@ -1,6 +1,6 @@
 # Freefall
 
-Say it or type it, and it happens on your PC. Freefall works the way OpenAI's Skydive does, but the model runs on your own graphics card, so nothing you do leaves the machine and the first action starts in about a tenth of a second.
+Say it or type it, and it happens on your PC. Freefall works the way OpenAI's Skydive does, but the model runs on your own graphics card, so your screen stays on the machine and the first action starts in about a tenth of a second.
 
 Built for Gemma 4 E4B through `llama-server` on an RTX 4070 Ti (12 GB).
 
@@ -20,6 +20,16 @@ Built for Gemma 4 E4B through `llama-server` on an RTX 4070 Ti (12 GB).
 Settings open from the taskbar icon or the mark at the left of the bar: action speed, voice, your standing instructions and the model.
 
 Freefall asks before paying, sending, deleting, typing a password or running a command. When a task ends it looks at the screen again, and says so if nothing there confirms the result.
+
+## Talking to it
+
+Ask a question and the answer appears in the bar. Freefall does not click, type or open anything to answer one. It remembers the last few messages, so "why?", "shorter" and "add that one" work.
+
+While it is working you can ask "are you there?" for a status, say "wait" or "stop", or correct it. When it asks for approval, only a plain yes approves. "What will you send?" gets an answer, and "no, make it 5pm" changes the task.
+
+For live facts such as weather, news and opening hours it looks them up on the web and names the source. Only the search words are sent. Turn this off in Settings, under Web.
+
+An online helper is optional and off. If you fill in `planner.cloud_base_url`, `cloud_api_key` and `cloud_model` in `config.yaml` with any OpenAI-compatible service, long tasks are planned there, and up to 1,400 characters of screen text are sent to it when Freefall gets stuck.
 
 ## How it stays fast
 
@@ -50,6 +60,7 @@ The task results predate the December 25 engine and interface changes and need a
 uv run freefall                  # start the app
 uv run pytest -q                 # tests
 uv run freefall-osworld --quick  # six live tasks, uses your mouse and keyboard
+python scripts/conversation_check.py  # 183 real-life messages, real model, pretend desktop
 python scripts/render_ui.py      # redraw docs/ui_previews without opening a window
 ```
 

@@ -134,6 +134,8 @@ def main() -> int:
         cfg.voice.tts_enabled = saved.get_setting("spoken_replies")
     if isinstance(saved.get_setting("sounds"), bool):
         cfg.voice.sound_cues_enabled = saved.get_setting("sounds")
+    if isinstance(saved.get_setting("web_lookup"), bool):
+        cfg.web.enabled = saved.get_setting("web_lookup")
     if isinstance(saved.get_setting("plan_ahead"), bool):
         cfg.planner.mode = "auto" if saved.get_setting("plan_ahead") else "off"
 
@@ -226,7 +228,9 @@ def main() -> int:
         on_spectrum=signals.voice_spectrum.emit,
         on_listening=signals.voice_listening.emit,
         on_status=lambda msg: signals.log_event.emit("system", msg),
-        on_speech_start=tts.stop_speaking,
+        # Holding the talk key silences Freefall at once. When always listening, the sound that started
+        # may be its own voice, so it keeps talking until real words from someone else arrive.
+        on_speech_start=lambda: tts.stop_speaking() if voice_holder and voice_holder[0].is_push_to_talk else None,
         on_speculative=controller.execute_speculative,
     )
     voice_holder.append(voice)
@@ -259,6 +263,10 @@ def main() -> int:
         controller.set_planner_mode("auto" if on else "off")
         memory.set_setting("plan_ahead", on)
 
+    def _set_web(on: bool) -> None:
+        cfg.web.enabled = on
+        memory.set_setting("web_lookup", on)
+
     def _local_models() -> list[dict]:
         return controller.llm_client.list_local_models_metadata()
 
@@ -283,6 +291,8 @@ def main() -> int:
             on_plan_ahead=_set_plan,
             on_instructions=lambda text: memory.set_setting("instructions", text),
             on_model=controller.switch_model,
+            web_lookup=cfg.web.enabled,
+            on_web_lookup=_set_web,
         )
         if not app_icon.isNull():
             win.setWindowIcon(app_icon)
@@ -320,6 +330,7 @@ def main() -> int:
         on_menu=_show_menu,
         memory=memory,
         voice_available=cfg.voice.enabled,
+        last_touched=lambda: monitor.last_human_commit,
     )
     act_show.triggered.connect(hud.toggle_summon)
 
@@ -341,8 +352,8 @@ def main() -> int:
         print(f"[{kind}] {message}", flush=True)
         if kind == "done":
             cues.play("done")
-        elif kind in ("say", "ask"):
-            hud.show_transcript(message)
+        elif kind in ("reply", "ask"):
+            hud.show_reply(message, asking=kind == "ask")
         elif kind == "error" or (kind == "warn" and not controller.is_running):
             hud.notice(message)
 
@@ -356,6 +367,9 @@ def main() -> int:
         hud.set_listening(active)
 
     def _on_transcript(text: str, _ms: float) -> None:
+        if tts.heard_itself(text):
+            return  # the microphone picked up Freefall's own voice
+        tts.stop_speaking()
         hud.show_transcript(text)
         _submit(text)
 

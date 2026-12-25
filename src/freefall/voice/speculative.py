@@ -25,6 +25,14 @@ _UNSAFE_SPEC_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "How do I open Chrome?" and "I tried to open Chrome" mention an app without asking for it.
+_NOT_A_COMMAND_RE = re.compile(
+    r"^\W*(?:(?:hey|so|ok|okay|um|uh|and|well)\W+)*(?:how|what|why|where|when|which|who|did|do|does|is|are|was|were|has|have|had)\b|"
+    r"\b(?:i|we|he|she|they|it)(?:'?(?:ve|d|m|s|re))?\s+(?:\w+\s+)?(?:tried|try|can'?t|couldn'?t|could not|cannot|was|were|had|have|used|keeps?|always|"
+    r"already|might|may)\b|\b(?:show|tell|teach)\s+me\s+(?:how|where)\b",
+    re.IGNORECASE,
+)
+
 # Immediate clause boundary right after the matched app/site name
 _IMMEDIATE_BOUNDARY_RE = re.compile(
     r"^\s*(?:,|\band\b|\bthen\b|\bgo\s+to\b|\bplay\b|\bsearch\b|\bfind\b|\bcheck\b|\bshow\b|\bwatch\b|\blook\b|\btype\b)",
@@ -58,6 +66,8 @@ KNOWN_APPS: dict[str, str] = {
 
 KNOWN_SITES: dict[str, str] = {
     "youtube": "https://www.youtube.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "amazon": "https://www.amazon.com",
     "you tube": "https://www.youtube.com",
     "gmail": "https://mail.google.com",
     "google": "https://www.google.com",
@@ -131,7 +141,7 @@ class SpeculativeClauseDispatcher:
     def feed_partial(self, partial_text: str) -> list[dict[str, Any]]:
         """Inspect a partial live transcript and return newly ready safe Tier-0 actions in spoken order."""
         text = (partial_text or "").strip()
-        if len(text) < 8 or _UNSAFE_SPEC_RE.search(text):
+        if len(text) < 8 or _UNSAFE_SPEC_RE.search(text) or _NOT_A_COMMAND_RE.search(text):
             return []
 
         # Collect candidates in spoken order: (char_pos, key, action, has_immediate_boundary)
