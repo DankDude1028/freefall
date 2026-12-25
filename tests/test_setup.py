@@ -209,6 +209,46 @@ def test_driver_version_and_card_wording():
     assert not setup.card_verdict(None)[0]
 
 
+def test_built_in_graphics_borrow_memory_and_say_so(monkeypatch):
+    for name in ("AMD Radeon(TM) 680M", "AMD Radeon 780M Graphics", "AMD Radeon(TM) Graphics", "Intel(R) Iris(R) Xe Graphics",
+                 "Intel(R) UHD Graphics 770", "Intel(R) Arc(TM) 140V GPU"):
+        assert setup._built_in(name), name
+    for name in ("AMD Radeon RX 7800 XT", "AMD Radeon RX 6800M", "AMD Radeon RX 7600M XT", "NVIDIA GeForce RTX 4070 Ti",
+                 "Intel(R) Arc(TM) A770 Graphics", "Intel(R) Arc(TM) B580 Graphics", "Parsec Virtual Display Adapter"):
+        assert not setup._built_in(name), name
+    laptop = Gpu("AMD Radeon(TM) 680M", 8 * setup.GB, False, shared=True)
+    monkeypatch.setattr(setup, "_pc_memory", lambda: 16 * setup.GB)
+    assert setup.card_verdict(laptop) == (False, "AMD Radeon 680M, built in. Freefall works, but slower than on a separate card.")
+    assert "vulkan" in setup.missing(False, True, True, laptop)[0].name
+
+
+def test_the_engine_can_find_microsofts_files_on_a_clean_pc():
+    folder = launcher._runtime_folder()
+    for dll in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+        assert (launcher.Path(folder) / dll).exists()
+
+
+def test_voice_falls_back_when_the_card_fails_on_real_sound(monkeypatch):
+    import faster_whisper
+
+    from freefall.config import VoiceConfig
+    from freefall.voice import stt
+
+    class Model:
+        def __init__(self, name, device, **kw):
+            self.device = device
+
+        def transcribe(self, audio, **kw):
+            if self.device == "cuda":
+                raise RuntimeError("cublas64_12.dll is not found")
+            return iter(()), None
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", Model)
+    monkeypatch.setattr(stt, "voice_on_disk", lambda cfg: True)
+    s = stt.LocalSTT(VoiceConfig(device="cuda"))
+    assert s.warm_up()[0] and s.device_used == "cpu" and s.ready
+
+
 def test_nothing_installed_is_reported_as_nothing(home):
     assert not launcher.has_model("gemma-4-e4b") and not launcher.has_fast_engine()
     assert launcher.find_best_local_gguf() is None and launcher.list_local_gguf_models() == []

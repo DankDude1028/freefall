@@ -338,7 +338,13 @@ class VoicePipeline:
         if held_key and not np.any(audio):
             self._on_problem("Your microphone is silent. Check that it isn't muted and that Windows lets apps use it.")
             return
-        text, ms = self._stt.transcribe(audio)
+        try:
+            text, ms = self._stt.transcribe(audio)
+        except Exception as exc:
+            print(f"[error] Voice: {exc!r}", flush=True)
+            if held_key:
+                self._on_problem("Voice stopped working. Restart Freefall, or type instead.")
+            return
         low = text.lower().strip(" .!?,")
         # Whisper hears these in silence. With the key held and a real voice, "thanks" means thanks.
         spoken = held_key and float(np.max(np.abs(audio))) >= self._cfg.vad_energy_threshold * 3

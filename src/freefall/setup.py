@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import threading
@@ -127,6 +128,7 @@ class Gpu:
     memory: int  # bytes
     nvidia: bool
     driver: float = 0.0
+    shared: bool = False  # built into the processor: memory is what it may borrow from the PC
 
     @property
     def cuda(self) -> bool:
@@ -137,6 +139,20 @@ def _nvidia_driver(version: str) -> float:
     """Windows writes NVIDIA driver 621.47 as 32.0.16.2147."""
     digits = "".join(version.split("."))[-5:]
     return int(digits) / 100 if len(digits) == 5 and digits.isdigit() else 0.0
+
+
+def _built_in(name: str) -> bool:
+    """Radeon 680M, Radeon Graphics, Iris Xe, UHD: these borrow the PC's memory. An RX 6800M does not."""
+    low = re.sub(r"\((?:tm|r)\)", "", name.lower())
+    if "radeon" in low:
+        return " rx " not in f" {low} " and bool(re.search(r"\b\d{3}m\b|graphics\b|vega \d{1,2}\b", low))
+    return "intel" in low and not re.search(r"arc\s+(?:pro\s+)?[ab]\d{2,3}", low)
+
+
+def _pc_memory() -> int:
+    import psutil
+
+    return int(psutil.virtual_memory().total)
 
 
 def find_gpu() -> Gpu | None:
@@ -153,17 +169,25 @@ def find_gpu() -> Gpu | None:
                 try:
                     with winreg.OpenKey(key, f"{n:04d}") as card:
                         name = str(winreg.QueryValueEx(card, "DriverDesc")[0])
-                        memory = winreg.QueryValueEx(card, "HardwareInformation.qwMemorySize")[0]
+                        try:
+                            memory = winreg.QueryValueEx(card, "HardwareInformation.qwMemorySize")[0]
+                        except OSError:
+                            if not _built_in(name):
+                                continue  # a virtual display, not a graphics card
+                            memory = 0
                         if isinstance(memory, bytes):
                             memory = int.from_bytes(memory, "little")
                         version = str(winreg.QueryValueEx(card, "DriverVersion")[0])
                 except OSError:
                     continue
-                nvidia = "nvidia" in name.lower()
-                found.append(Gpu(name, int(memory), nvidia, _nvidia_driver(version) if nvidia else 0.0))
+                nvidia, shared = "nvidia" in name.lower(), _built_in(name)
+                if shared:  # Windows lets it use up to half of the PC's memory on top of its own slice
+                    memory = int(memory) + _pc_memory() // 2
+                found.append(Gpu(name, int(memory), nvidia, _nvidia_driver(version) if nvidia else 0.0, shared))
     except OSError:
         return None
-    return max(found, key=lambda g: g.memory, default=None)
+    # A real card with room for the model beats a built-in one that borrows more.
+    return max(found, key=lambda g: (not g.shared and g.memory >= 5.5 * GB, g.memory), default=None)
 
 
 def card_verdict(gpu: Gpu | None) -> tuple[bool, str]:
@@ -172,6 +196,10 @@ def card_verdict(gpu: Gpu | None) -> tuple[bool, str]:
         return False, "No graphics card with its own memory. Freefall will run, but slowly."
     size = f"{round(gpu.memory / GB)} GB"
     name = gpu.name.replace("NVIDIA ", "").replace("(TM)", "").replace("(R)", "")
+    if gpu.shared:
+        if _pc_memory() < 14 * GB:
+            return False, f"{name}, built in. This PC has little memory for the model, so expect slow replies."
+        return False, f"{name}, built in. Freefall works, but slower than on a separate card."
     if gpu.memory < 7.5 * GB:
         return False, f"{name}, {size}. Freefall works best with 8 GB, so expect slower replies."
     return True, f"{name}, {size}"

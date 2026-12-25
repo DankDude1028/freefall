@@ -497,7 +497,10 @@ class AgentController:
 
     async def _probe_llm_startup(self) -> None:
         try:
-            info = self._llm.active_model or await self._llm.ensure_ready()
+            info = self._llm.active_model
+            if info is None:
+                info = await self._llm.ensure_ready()
+                await self._llm.prime(SYSTEM_PROMPT)
             self._cb.on_model_ready(info)
             mode = "reads the screen as text and images" if self._llm.vision_available else "reads the screen as text only"
             self._cb.on_log("system", f"Connected to {info.id} ({mode})")
@@ -535,6 +538,7 @@ class AgentController:
                 self._cb.on_state("loading", "Switching models")
                 try:
                     info = await self._llm.hot_swap_local_model(model_id)
+                    await self._llm.prime(SYSTEM_PROMPT)
                     self._cb.on_model_ready(info)
                     self._cb.on_state("idle", "Switched models")
                     self._cb.on_log("system", f"Switched local model to {info.id}")

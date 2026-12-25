@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -75,6 +76,14 @@ def has_fast_engine() -> bool:
         return True
     found = find_cuda_llama_server()
     return bool(found and (shutil.which("llama-server") or "cuda12" in str(found[0])))
+
+
+def _runtime_folder() -> str:
+    """Microsoft's C++ files, which llama-server needs and a new PC may lack. Qt brings a copy.
+    It goes last on the PATH, so the PC's own copy wins when there is one."""
+    spec = importlib.util.find_spec("PySide6")
+    folder = Path(spec.origin).parent if spec and spec.origin else None
+    return str(folder) if folder and (folder / "msvcp140.dll").exists() else ""
 
 
 def port_is_free(port: int) -> bool:
@@ -376,7 +385,7 @@ class ManagedBackend:
 
         env = os.environ.copy()
         extra_path = os.pathsep.join(str(d) for d in dll_dirs)
-        env["PATH"] = f"{extra_path}{os.pathsep}{env.get('PATH', '')}"
+        env["PATH"] = os.pathsep.join(filter(None, (extra_path, env.get("PATH", ""), _runtime_folder())))
 
         # Try MTP speculative head (e.g. Gemma 4 E4B) -> ngram-mod self-speculation -> plain
         attempts: list[tuple[str, bool]] = []

@@ -235,8 +235,8 @@ class SetupWindow(QWidget):
         self._ticks: dict[str, Icon] = {}
         self._notes: dict[str, QLabel] = {}
         rows = (
-            ("open", ("Alt", "Space"), "Open or hide the bar", "Then type what you want"),
-            ("talk", ("Ctrl", "Space"), "Hold to talk", "Let go when you have finished"),
+            ("talk", ("Ctrl", "Space"), "Hold and say what you want", "Let go, and it starts"),
+            ("open", ("Alt", "Space"), "Open the bar to type instead", "Press it again to hide it"),
             ("stop", ("Esc", "Esc"), "Stop whatever it is doing", "Moving the mouse pauses it"),
         )
         for i, (name, keys, title, note) in enumerate(rows):
@@ -415,7 +415,7 @@ class SetupWindow(QWidget):
     def show_ready(self, has_mic: bool = True, first_time: bool = True, opens_at_sign_in: bool = False) -> None:
         self._show(
             "ready", "ready", "Freefall is ready" if first_time else "Three keys to know",
-            "Try each of these now. It always asks before it pays, sends, deletes or runs a command.",
+            "Try it now: hold Ctrl and Space and talk. It always asks before it pays, sends, deletes or runs a command.",
         )
         for name, tick in self._ticks.items():
             tick.set("none", self._c.accent)
@@ -426,7 +426,7 @@ class SetupWindow(QWidget):
         self.sign_in.blockSignals(True)
         self.sign_in.setChecked(opens_at_sign_in)
         self.sign_in.blockSignals(False)
-        self._buttons("Start using Freefall" if first_time else "Done", self._finish)
+        self._buttons("Done", self._finish)
         self._first.setFocus()
 
     # ---------- trying the keys
@@ -441,7 +441,7 @@ class SetupWindow(QWidget):
             self.levels.push(bands, talking)
 
     def heard(self, text: str) -> None:
-        """What was said while practising is shown, not carried out."""
+        """The words so far, while the person is still talking."""
         if self.phase == "ready":
             self._notes["talk"].setText(f'I heard "{text}"' if len(text) < 60 else f'I heard "{text[:58]}…"')
             self.adjustSize()
@@ -469,6 +469,11 @@ class SetupWindow(QWidget):
 
     def _skip(self) -> None:
         self._leave(self._on_skip)
+
+    def step_aside(self) -> None:
+        """The person has started using Freefall, so the introduction has done its job."""
+        if self.phase == "ready":
+            self._leave(lambda: None)
 
     def _finish(self) -> None:
         self._leave(self._done)

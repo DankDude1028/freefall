@@ -4,11 +4,11 @@ Say it or type it, and it happens on your PC. Freefall works the way OpenAI's Sk
 
 ## Installing it
 
-You need Windows 10 or 11, a graphics card with 8 GB or more, and about 9 GB of free space. A smaller card works, more slowly. Nothing else has to be installed first.
+You need Windows 10 or 11, a graphics card with 8 GB or more, and about 9 GB of free space. It is tuned on NVIDIA. AMD and Intel cards use a different engine, which is still being tested on real hardware. A smaller card, or graphics built into the processor, is slower and needs 16 GB of memory in the PC. Nothing else has to be installed first.
 
 1. Unzip `Freefall-0.1.0.zip` and open **Install Freefall**. It needs no administrator rights. Windows may warn that the file is from an unknown publisher, because Freefall isn't signed yet: choose More info, then Run anyway.
 2. Freefall opens and shows what it needs to download, usually 6.1 GB. Press Download. You can pause it, or close it and carry on later.
-3. Try the three keys it shows you. That's all.
+3. When it says it is ready, hold `Ctrl+Space` and say what you want. That's all.
 
 If LM Studio already has Gemma 4 E4B, Freefall uses that copy and downloads only what is missing. Its own files live in `%USERPROFILE%\.freefall`. To remove it, use Installed apps in Windows Settings.
 

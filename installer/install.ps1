@@ -166,7 +166,14 @@ try {
     if (-not $FilesOnly) {
         New-Shortcuts $python
         Register-Uninstall
+        Set-Status 'Opening Freefall'
         Start-Process $python -ArgumentList '-m freefall.main' -WorkingDirectory $App
+        # Stay until Freefall is up, so there is never a moment with nothing on screen.
+        for ($i = 0; $i -lt 150; $i++) {
+            Step-Window
+            $probe = New-Object System.Net.Sockets.TcpClient
+            try { $probe.Connect('127.0.0.1', 47831); break } catch { Start-Sleep -Milliseconds 100 } finally { $probe.Close() }
+        }
     }
     Set-Status 'Installed'
     if ($script:Form) { $script:Form.Hide() }

@@ -329,6 +329,26 @@ class LocalLLMClient:
         )
         return self._active_model
 
+    async def prime(self, system_prompt: str) -> None:
+        """Have the model read its instructions now, so the first request is as quick as the rest.
+        On a slower graphics card this is several seconds the person would otherwise wait."""
+        if self._active_model is None:
+            return
+        body: dict[str, Any] = {
+            "model": self._active_model.id,
+            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": "Ready?"}],
+            "max_tokens": 1,
+            "temperature": 0.0,
+        }
+        if self._cfg.disable_thinking and self._supports_extra_kwargs:
+            body["reasoning_effort"] = "none"
+        try:
+            await self._client.post(
+                self._cfg.base_url.rstrip("/") + "/chat/completions", headers=self._headers(), json=body, timeout=120.0
+            )
+        except httpx.HTTPError:
+            pass  # only a head start: the first request works without it
+
     async def _try_start_lmstudio(self) -> None:
         lms = shutil.which("lms")
         if not lms:

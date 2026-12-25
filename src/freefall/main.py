@@ -255,7 +255,7 @@ def main() -> int:
         # Holding the talk key silences Freefall at once. When always listening, the sound that started
         # may be its own voice, so it keeps talking until real words from someone else arrive.
         on_speech_start=lambda: tts.stop_speaking() if voice_holder and voice_holder[0].is_push_to_talk else None,
-        # While someone is trying the keys, what they say is shown and not acted on.
+        # Nothing starts early while someone is still learning the keys.
         on_speculative=lambda action: None if practising() else controller.execute_speculative(action),
     )
     voice_holder.append(voice)
@@ -269,6 +269,10 @@ def main() -> int:
         return bool(setup_holder) and setup_holder[0].phase == "ready"
 
     def _submit(text: str) -> None:
+        if practising():
+            memory.set_setting("welcomed", True)
+            setup_holder[0].step_aside()  # out of the way before Freefall looks at the screen
+            hud.show()
         tts.stop_speaking()
         controller.submit_command(text)
 
@@ -444,9 +448,6 @@ def main() -> int:
     def _on_transcript(text: str, _ms: float) -> None:
         if tts.heard_itself(text):
             return  # the microphone picked up Freefall's own voice
-        if practising():
-            setup_holder[0].heard(text)
-            return
         tts.stop_speaking()
         hud.show_transcript(text)
         _submit(text)

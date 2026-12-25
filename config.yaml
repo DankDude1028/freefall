@@ -9,7 +9,7 @@ llm:
   vision_enabled: "auto"
   temperature: 0.0
   max_tokens: 280
-  timeout_seconds: 45.0
+  timeout_seconds: 90.0  # slower graphics cards need a while to read a busy screen
   disable_thinking: true
   auto_start_backend: true
   llama_ctx_size: 16384
