@@ -24,6 +24,7 @@ class UserMemory:
             "notes": {},
             "command_history": [],
             "hud_pos": None,
+            "settings": {},
         }
         if enabled:
             self._load()
@@ -36,6 +37,7 @@ class UserMemory:
             if isinstance(loaded, dict):
                 self._data["notes"] = dict(loaded.get("notes") or {})
                 self._data["command_history"] = list(loaded.get("command_history") or [])[-50:]
+                self._data["settings"] = dict(loaded.get("settings") or {})
                 pos = loaded.get("hud_pos")
                 if isinstance(pos, list) and len(pos) == 2:
                     self._data["hud_pos"] = [int(pos[0]), int(pos[1])]
@@ -86,6 +88,15 @@ class UserMemory:
                 scored.append((overlap, f"{k}: {v}"))
         scored.sort(key=lambda item: -item[0])
         return [item[1] for item in scored[:limit]]
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return self._data["settings"].get(key, default)
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._data["settings"][key] = value
+            self._save()
 
     def push_command(self, cmd: str) -> None:
         c = cmd.strip()

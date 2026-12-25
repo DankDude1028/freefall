@@ -17,16 +17,19 @@ from freefall.agent.direct import parse_commands, resolve, matches_context, fina
 from freefall.agent.memory import UserMemory
 from freefall.agent.planner import TaskPlanner
 from freefall.agent.router import PerceptionRouter
-from freefall.agent.safety import RiskAssessment, assess_action_risk, summarize_action
+from freefall.agent.safety import RiskAssessment, _hit_test_element, assess_action_risk, summarize_action
+from freefall.agent.verify import ActionRecord, verify_completion
 from freefall.capture.diff import compute_frame_diff, wait_for_ui_settle
 from freefall.capture.screen import CapturedFrame, ScreenCapturer
-from freefall.capture.uia import UIAExtractor
+from freefall.capture.uia import UIAExtractor, UISnapshot
 from freefall.config import FreefallConfig
 from freefall.input.executor import InputExecutor
 from freefall.input.monitor import HardwareSafetyMonitor
 from freefall.llm.client import LocalLLMClient, ModelInfo, StreamMetrics
 from freefall.llm.prompts import SYSTEM_PROMPT, build_step_message
 from freefall.win32_utils import (
+    focus_window_by_hwnd,
+    get_clipboard_sequence,
     get_clipboard_text,
     get_foreground_window_info,
     get_primary_screen_size,
@@ -53,6 +56,125 @@ _SCREEN_TASK_VERB_RE = re.compile(
     re.I,
 )
 _INJECTION_GUARD_RE = re.compile(r"\b(ignore\s+(?:previous|all\s+prior|the\s+user)|system\s+override|disregard\s+previous)\b", re.I)
+
+
+# Only these goals hand control of the next step to what the page says. "Reply to each item" does not.
+_FOLLOWS_SCREEN_RE = re.compile(
+    r"\b(stages?|on[- ]screen|instructions?|prompts?|wizard|exercises?|tutorial|quiz|challenges?|walkthrough)\b", re.I
+)
+# "Where do I turn on dark mode?" asks to be shown. "Turn on dark mode" asks for it to be done.
+_GUIDE_RE = re.compile(
+    r"^\W*(?:(?:can|could|would|will) you )?(?:please )?(?:"
+    r"(?:show|tell|teach) me (?:where|how|which|what)|where(?:'s| is| are| do| can| would| should)\b|"
+    r"how (?:do|can|would|should) (?:i|you|we)\b|point (?:to|at|out)\b|(?:circle|highlight) the\b|"
+    r"which (?:button|menu|setting|tab|icon|option)\b)",
+    re.I,
+)
+_CLEAR_MARKS_RE = re.compile(
+    r"^\W*(?:clear|remove|hide|erase|get rid of)\s+(?:(?:that|the|those|these|all|your)\s+)*"
+    r"(?:pointers?|drawings?|notes?|marks?|markings?|annotations?|circles?|arrows?)\W*$",
+    re.I,
+)
+_RESUME_WORDS = {"continue", "resume", "go on", "carry on", "keep going"}
+_WHOLE_DOC_RE = re.compile(
+    r"\b(replace (?:everything|all(?: of)?(?: the| its)? (?:text|contents?))|overwrite|rewrite|start over|from scratch|"
+    r"(?:clear|empty|erase|wipe) (?:it|the|this|all|everything)|delete (?:everything|all)|select all)\b",
+    re.I,
+)
+_BROWSERS = ("chrome.exe", "msedge.exe", "firefox.exe")
+_TERMINALS = ("windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "mintty.exe")
+
+_STOP_TEXT = {
+    "Physical mouse click": "You took over",
+    "Physical mouse movement": "You took over",
+    "Physical keyboard typing": "You took over",
+    "Double-Esc kill switch": "Stopped",
+    "Ctrl+Alt+Shift+S emergency stop": "Stopped",
+}
+
+
+def named_control(goal: str, elements):
+    """The one control the question names outright ("where is the accent color?"), or None.
+
+    Lets a "where is it" question be answered from the UI tree at once, without the model. A name
+    counts when it is two or more words long or ends the question, so a passing word does not match.
+    """
+    asked = " ".join(re.findall(r"\w+", goal.lower()))
+    found: dict[str, list] = {}
+    for e in elements:
+        words = re.findall(r"\w+", e.name.lower())
+        name = " ".join(words)
+        if e.role in ("text", "doc") or e.is_chrome or len(name) < 4 or len(words) > 6:
+            continue
+        if re.search(rf"\b{re.escape(name)}\b", asked) and (len(words) > 1 or asked.endswith(name)):
+            found.setdefault(name, []).append(e)
+    if not found:
+        return None
+    best = max(found, key=len)
+    others = [n for n in found if n != best and n not in best]
+    return found[best][0] if len(found[best]) == 1 and not others else None
+
+
+def _editable_doc(snap):
+    """The native text document on screen (focused one first), or None for browsers and terminals."""
+    if not snap.window or snap.window.process_name.lower() in _BROWSERS + _TERMINALS:
+        return None
+    docs = [e for e in snap.elements if e.role == "doc"]
+    return next((d for d in docs if d.is_focused), docs[0] if len(docs) == 1 else None)
+
+
+def _document_excerpt(text: str, goal: str, limit: int = 1600) -> str:
+    """Whole document when short; otherwise the start plus the lines that share words with the goal."""
+    if len(text) <= limit:
+        return text
+    head = text[: limit // 2].rsplit("\n", 1)[0]
+    words = {w for w in re.findall(r"[a-z0-9_]{4,}", goal.lower())}
+    room = limit - len(head)
+    picked: list[str] = []
+    for line in text[len(head):].split("\n"):
+        if any(w in line.lower() for w in words) and len(line) + 1 <= room:
+            picked.append(line)
+            room -= len(line) + 1
+    return head + "\n[...]\n" + "\n".join(picked)
+
+
+def approved_target_unchanged(before, after, action: dict[str, Any], resolved_xy=None, category: str = "") -> bool:
+    """True when what the user approved is still what the action would hit.
+
+    Focus and unrelated text (a clock, a counter) may change while the user decides. The window,
+    the control itself, every typed value and, for payments, every figure on screen may not.
+    """
+    if after.error or not before.window or not after.window:
+        return False
+    if (before.window.hwnd, before.window.rect) != (after.window.hwnd, after.window.rect):
+        return False
+
+    def values(snap):
+        return sorted((e.role, e.name, e.value) for e in snap.elements if e.role in ("input", "doc", "combo"))
+
+    if values(before) != values(after):
+        return False
+    if category == "financial":
+        def figures(snap):
+            return sorted(e.name for e in snap.elements if re.search(r"\d", e.name))
+        if figures(before) != figures(after):
+            return False
+
+    def same(a, b) -> bool:
+        return bool(a and b) and (a.role, a.name, a.automation_id, a.rect) == (b.role, b.name, b.automation_id, b.rect)
+
+    op = action.get("op")
+    if op in ("click_id", "type_id"):
+        old, new = before.get_by_id(int(action["id"])), after.get_by_id(int(action["id"]))
+        return same(old, new)
+    if op == "click" and resolved_xy is not None:
+        old, new = _hit_test_element(before, *resolved_xy), _hit_test_element(after, *resolved_xy)
+        return same(old, new) or (old is None and new is None)
+    if op in ("type", "key", "hotkey"):
+        old = next((e for e in before.elements if e.is_focused), None)
+        new = next((e for e in after.elements if e.is_focused), None)
+        return same(old, new) or (old is None and new is None)
+    return True
 
 
 def _extract_active_screen_task(uia_snap) -> str | None:
@@ -82,7 +204,8 @@ def _is_multi_stage_goal(goal: str) -> bool:
 
 class Outcome(str, Enum):
     """Explicit terminal outcomes so failed/aborted turns never poison _session_turns as 'completed'."""
-    VERIFIED = "verified"
+    VERIFIED = "verified"  # the model said done and something on screen backs it up
+    REPORTED = "reported"  # the model said done but nothing observable confirms it
     INPUT_SENT = "input_sent"
     NEEDS_CLARIFICATION = "needs_clarification"
     BLOCKED = "blocked"
@@ -121,6 +244,7 @@ class AgentCallbacks:
     on_confirm_needed: Callable[[RiskAssessment], None] = lambda risk: None
     on_model_ready: Callable[[ModelInfo], None] = lambda info: None
     on_speak: Callable[[str], None] = lambda text: None
+    on_clear_marks: Callable[[], None] = lambda: None
     on_mission: Callable[[dict[str, Any]], None] = lambda data: None
     on_spec_pill: Callable[[str, str, str, float], None] = lambda pid, lbl, st, ms: None
     allow_action: Callable[[dict, object], bool] = lambda action, bundle: True
@@ -216,6 +340,11 @@ class AgentController:
         self._spec_lock = threading.Lock()
         self._spec_notes: list[tuple[float, str]] = []
         self._spec_started_at: float = 0.0
+        self._stop_reason = ""
+        self._paused = False
+        self._pause_manual = False
+        self._pause_started = 0.0
+        self._resume_now = threading.Event()
 
     def clear_session(self) -> None:
         """Reset multi-turn conversation history, entity bindings, and pending speculative notes."""
@@ -232,6 +361,8 @@ class AgentController:
         op = str(action.get("op", ""))
         if op not in ("open_app", "open_url", "focus_window"):
             return False, f"Speculative op '{op}' rejected"
+        if assess_action_risk(action, None, self._cfg.safety).requires_confirm:
+            return False, "Needs confirmation"
         if not self._exec_lock.acquire(blocking=False):
             return False, "Executor busy"
         t_start = time.perf_counter()
@@ -340,7 +471,7 @@ class AgentController:
         try:
             info = self._llm.active_model or await self._llm.ensure_ready()
             self._cb.on_model_ready(info)
-            mode = "Hybrid Vision + UIA" if self._llm.vision_available else "Hyper-Fast UIA Mode"
+            mode = "reads the screen as text and images" if self._llm.vision_available else "reads the screen as text only"
             self._cb.on_log("system", f"Connected to {info.id} ({mode})")
         except Exception as exc:
             self._cb.on_log("warn", str(exc))
@@ -407,6 +538,14 @@ class AgentController:
             self._cb.on_log("warn", "Awaiting confirmation — say 'yes' to approve or 'no' to cancel.")
             return
 
+        if _CLEAR_MARKS_RE.match(cleaned):
+            self._cb.on_clear_marks()
+            return
+
+        if self._paused and cleaned.lower().strip(" .!") in _RESUME_WORDS:
+            self.resume()
+            return
+
         if self._is_running:
             with self._steering_lock:
                 self._pending_steering = cleaned
@@ -423,7 +562,64 @@ class AgentController:
         self._awaiting_confirm = False
         self._confirm_event.set()
 
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def pause(self, reason: str) -> None:
+        """The person touched the mouse or keyboard. Hand over at once, and keep the task.
+
+        Moving the mouse pauses until it is still again. Clicking or typing means they are doing
+        something themselves, so the task then waits until they say to carry on.
+        """
+        if not self._is_running or self._awaiting_confirm or self._paused:
+            return
+        self._resume_now.clear()
+        self._pause_manual = reason != "Physical mouse movement"
+        self._pause_started = time.perf_counter()
+        self._paused = True
+        self._cb.on_state("paused", self._pause_text())
+
+    def resume(self) -> None:
+        if self._paused:
+            self._resume_now.set()
+
+    def _pause_text(self) -> str:
+        return "Paused, you have control" if self._pause_manual else "Paused while you use the mouse"
+
+    async def _wait_mouse_still(self, quiet_s: float = 0.25, limit_s: float = 3.0) -> None:
+        deadline = time.perf_counter() + limit_s
+        while time.perf_counter() < deadline and time.perf_counter() - self._monitor.last_human_input < quiet_s:
+            await asyncio.sleep(0.03)
+
+    async def _hold_while_paused(self) -> bool:
+        """Wait out a pause. True means carry on with the task, False means it was stopped."""
+        for _ in range(15):  # the hook halts input first and reports the pause a moment later
+            if self._paused or self._stop_reason:
+                break
+            await asyncio.sleep(0.01)
+        if not self._paused:
+            return False
+        while not self._resume_now.is_set() and not self._pending_steering:
+            if self._stop_reason:
+                return False
+            if not self._pause_manual:
+                if self._monitor.last_human_commit > self._pause_started:
+                    self._pause_manual = True
+                    self._cb.on_state("paused", self._pause_text())
+                elif time.perf_counter() - self._monitor.last_human_input >= 1.2:
+                    break
+            await asyncio.sleep(0.05)
+        await self._wait_mouse_still()
+        if self._stop_reason:
+            return False
+        self._paused = False
+        self._monitor.abort_event.clear()
+        self._cb.on_state("acting", self._current_goal)
+        return True
+
     def abort(self, reason: str = "Stopped by user") -> None:
+        self._paused = False
         self._monitor.abort_event.set()
         self._monitor.set_agent_acting(False)
         self._batch_cancel.set()
@@ -439,8 +635,10 @@ class AgentController:
 
             self._loop.call_soon_threadsafe(_cancel_task)
         self._is_running = False
-        self._cb.on_state("override" if "mouse" in reason.lower() else "idle", reason)
-        self._cb.on_log("warn", reason)
+        shown = _STOP_TEXT.get(reason.split(": ", 1)[-1], reason)
+        self._stop_reason = shown
+        self._cb.on_state("override" if shown == "You took over" else "idle", shown)
+        self._cb.on_log("warn", shown)
 
     async def _launch_task(self, goal: str) -> None:
         if self._active_task and not self._active_task.done():
@@ -512,8 +710,22 @@ class AgentController:
         last_step_was_scroll = False
         avoid_keys: dict[tuple[str, str], str] = {}
         empty_json_streak = 0
+        self._stop_reason = ""
+        self._paused = False
+        guide = bool(_GUIDE_RE.match(goal))
+        guided = False
+        said = ""
+        self._cb.on_clear_marks()
+        records: list[ActionRecord] = []
+        evidence: list[str] = []
+        done_rejections = 0
+        last_problem = ""
+        clip_seq0 = get_clipboard_sequence()
+        clip_text0: str | None = None
+        if re.search(r"\bcop(?:y|ied)\b|clipboard", goal, re.I):
+            clip_text0 = await asyncio.to_thread(get_clipboard_text) or ""
 
-        self._cb.on_state("acting", f"Running: {goal}")
+        self._cb.on_state("acting", goal)
         self._cb.on_log("user", goal)
         t_mission_start = time.perf_counter()
         mission_items: list[dict[str, Any]] = []
@@ -530,11 +742,13 @@ class AgentController:
                     "detail": detail,
                     "bound": bound or (latest_ent.short_label() if latest_ent else ""),
                     "elapsed_s": round(time.perf_counter() - t_mission_start, 2),
+                    "outcome": final_outcome.value,
+                    "evidence": list(evidence),
                     "items": list(mission_items[-6:]),
                 }
             )
 
-        _emit_mission("running", "Observing active workspace…")
+        _emit_mission("running", "Reading the screen")
 
         try:
             info = self._llm.active_model or await self._llm.ensure_ready()
@@ -546,7 +760,7 @@ class AgentController:
             return
 
         # Optional 1-shot high-level planner (0ms overhead on simple commands; auto-activates on complex multi-app goals)
-        if not pending and self._cfg.planner.mode != "off":
+        if not pending and not guide and self._cfg.planner.mode != "off":
             fg_now = await asyncio.to_thread(get_foreground_window_info)
             vis_wins: list[str] = []
             if isinstance(self._uia, UIAExtractor):
@@ -567,7 +781,18 @@ class AgentController:
         try:
             for step in range(1, self._cfg.speed.max_steps_per_task + 1):
                 if self._monitor.abort_event.is_set():
-                    break
+                    if not await self._hold_while_paused():
+                        break
+                    history.append(
+                        "The user used the mouse or keyboard, so the screen may have changed. "
+                        "Look at the current state and carry on with GOAL. Do not redo finished steps."
+                    )
+                    pending.clear()
+                    recent_sigs.clear()
+                    prev_btn_click = None
+                    selection = None
+                    scroll_rect = None
+                    retry_start = None
 
                 # Consume any live mid-task steering instruction
                 steering_note: str | None = None
@@ -579,6 +804,7 @@ class AgentController:
                         scroll_rect = None
                         pending.clear()
                         current_goal = f"{current_goal} (Updated: {steering_note})"
+                        guide = guide and bool(_GUIDE_RE.match(steering_note))
                         self._current_goal = current_goal
                 self._batch_cancel.clear()
 
@@ -615,6 +841,17 @@ class AgentController:
                         )
                 force_vision_next = False
                 pending_zoom = None
+
+                # The question names something on screen: point at it now, no model call needed.
+                here = named_control(current_goal, bundle.uia.elements) if guide and not guided else None
+                if here is not None:
+                    l, t, r, b = here.rect
+                    self._cb.on_annotation(l, t, r - l, b - t, here.name, "circle")
+                    final_outcome = Outcome.VERIFIED
+                    final_summary = f'"{here.name}" is marked on your screen'
+                    self._cb.on_log("done", final_summary)
+                    self._cb.on_state("idle", final_summary)
+                    break
 
                 # Bind one literal operation to fresh perception. Never carry an
                 # element ID across a screen update or bypass the dispatch gate.
@@ -753,7 +990,17 @@ class AgentController:
                         avoid_keys = {k: v for k, v in avoid_keys.items() if "NO EFFECT" not in v}
 
                 compact = self._cfg.speed.preset == "turbo" and not self._cfg.speed.direct_resolver
-                active_screen_task = _extract_active_screen_task(bundle.uia) if multi_stage_goal else None
+                active_screen_task = (
+                    _extract_active_screen_task(bundle.uia)
+                    if multi_stage_goal and _FOLLOWS_SCREEN_RE.search(current_goal)
+                    else None
+                )
+                doc_excerpt: str | None = None
+                doc_el = _editable_doc(bundle.uia) if not direct else None
+                if doc_el is not None:
+                    doc_text = await asyncio.to_thread(self._uia.read_document, bundle.uia.window, doc_el)
+                    if isinstance(doc_text, str) and doc_text.strip():
+                        doc_excerpt = _document_excerpt(doc_text, current_goal)
                 unseen_all = [t for t in seen_view_texts if t not in cur_text_set]
                 if len(unseen_all) > 10:
                     _stop = {"the", "and", "for", "into", "from", "with", "that", "this", "click", "scroll", "down", "find", "enter", "then", "your"}
@@ -777,6 +1024,9 @@ class AgentController:
                 hist_for_prompt = list(spec_context) + list(history)
                 if prior_unseen:
                     hist_for_prompt.append("Previously seen on earlier tab/scroll (untrusted): " + " | ".join(prior_unseen))
+                standing = str(self._memory.get_setting("instructions", "") or "").strip()
+                if standing:
+                    hist_for_prompt.append(f"User's standing instructions: {standing[:600]}")
                 mem_notes = self._memory.relevant_notes(current_goal)
                 if mem_notes:
                     hist_for_prompt.append("Saved user preferences: " + " | ".join(mem_notes))
@@ -819,6 +1069,8 @@ class AgentController:
                     multi_stage=multi_stage_goal,
                     active_screen_task=active_screen_task,
                     session_turns=session_ctx,
+                    document_text=doc_excerpt,
+                    guide=guide,
                 )
 
                 # 2. Stream actions from local LLM and execute EACH action the millisecond it arrives!
@@ -903,6 +1155,7 @@ class AgentController:
                             and executed_in_step == 0
                             and not history
                             and not multi_stage_goal
+                            and not guide
                             and re.search(r"\b(close|shut|quit|exit|open|launch|click|type|play|copy|save)\b", current_goal, re.I)
                         ):
                             self._cb.on_log("system", "Blocked zero-action done on Step 1 — prompting action")
@@ -915,14 +1168,10 @@ class AgentController:
                         if multi_stage_goal and premature_done_skips < 15:
                             vis_joined = " ".join(e.name for e in bundle.uia.elements if e.role == "text")
                             vis_low = vis_joined.lower()
-                            has_final_btn = any(
-                                e.role == "btn" and ("copy markdown" in e.name.lower() or "download" in e.name.lower())
-                                for e in bundle.uia.elements
-                            )
                             m_st = _STAGE_COUNTER_RE.search(vis_joined)
                             mid_transition = "loading next" in vis_low or "moving to next" in vis_low
                             incomplete_stage = bool(m_st and int(m_st.group(1)) < int(m_st.group(2)))
-                            if not has_final_btn and (mid_transition or incomplete_stage):
+                            if mid_transition or incomplete_stage:
                                 premature_done_skips += 1
                                 self._cb.on_log("system", "Multi-stage workflow still in progress — continuing to next stage")
                                 await asyncio.sleep(0.42)
@@ -931,8 +1180,56 @@ class AgentController:
                                 )
                                 executed_in_step += 1
                                 break
-                        summary = str(action.get("summary") or "Task complete.")
-                        final_outcome = Outcome.VERIFIED
+                        if guide:
+                            if not guided and not said and done_rejections < 1:
+                                done_rejections += 1
+                                history.append("Nothing was shown yet. Annotate the control or say where it is, then done.")
+                                executed_in_step += 1
+                                break
+                            final_outcome = Outcome.VERIFIED if guided or said else Outcome.REPORTED
+                            final_summary = said or str(action.get("summary") or "") or (
+                                "Marked on your screen" if guided else "Could not find it on this screen"
+                            )
+                            self._cb.on_log("done", final_summary)
+                            self._cb.on_state("idle", final_summary)
+                            task_finished = True
+                            break
+                        # "done" is a claim. Look at the screen before repeating it to the user.
+                        if records and executed_in_step:
+                            await asyncio.sleep(0.15)  # let the last input of this batch land
+                        proof = await asyncio.to_thread(self._uia.snapshot)
+                        clip_changed: bool | None = None
+                        if get_clipboard_sequence() == clip_seq0:
+                            clip_changed = False
+                        elif clip_text0 is not None:
+                            # The counter also moves when long text is typed by paste, so compare contents.
+                            if await asyncio.to_thread(get_clipboard_text) != clip_text0:
+                                clip_changed = True
+                        verdict = verify_completion(
+                            current_goal, records, proof if isinstance(proof, UISnapshot) else None, clip_changed
+                        )
+                        if (
+                            verdict.status == "contradicted"
+                            and done_rejections < 2
+                            and verdict.problem != last_problem
+                            and step < self._cfg.speed.max_steps_per_task
+                        ):
+                            done_rejections += 1
+                            last_problem = verdict.problem
+                            self._cb.on_log("warn", f"Not finished yet: {verdict.problem}")
+                            history.append(f"NOT DONE YET: {verdict.problem}. Fix this, then emit done.")
+                            executed_in_step += 1
+                            break
+                        evidence = verdict.evidence
+                        summary = str(action.get("summary") or "").strip()
+                        if verdict.status == "confirmed":
+                            final_outcome = Outcome.VERIFIED
+                            summary = summary or "Done"
+                        else:
+                            final_outcome = Outcome.REPORTED
+                            summary = summary or "Finished, but nothing on screen confirms it"
+                            if verdict.problem:
+                                summary = f"Finished, but check this: {verdict.problem}"
                         final_summary = summary
                         self._cb.on_log("done", summary)
                         self._cb.on_state("idle", summary)
@@ -941,7 +1238,7 @@ class AgentController:
                         break
 
                     if op == "ask":
-                        q = str(action.get("question") or "Need clarification.")
+                        q = str(action.get("question") or "What should I do next?")
                         final_outcome = Outcome.NEEDS_CLARIFICATION
                         final_summary = q
                         self._cb.on_log("ask", q)
@@ -959,6 +1256,7 @@ class AgentController:
                     if op == "say":
                         msg = str(action.get("text") or "")
                         if msg:
+                            said = msg
                             self._cb.on_log("say", msg)
                             self._cb.on_speak(msg)
                             history.append(f"Observation (untrusted): {msg}")
@@ -1011,6 +1309,24 @@ class AgentController:
                         continue
 
                     if op == "annotate":
+                        label = str(action.get("text") or "")
+                        shape = str(action.get("shape") or "box").lower()
+                        if "id" in action:
+                            try:
+                                marked = bundle.uia.get_by_id(int(action["id"]))
+                            except (TypeError, ValueError):
+                                marked = None
+                            if marked is None:
+                                history.append(f"Element #{action.get('id')} does not exist. Use an #id from ELEMENTS.")
+                                executed_in_step += 1
+                                break
+                            l, t, r, b = marked.rect
+                            self._cb.on_annotation(l, t, r - l, b - t, label or marked.name, shape)
+                            self._cb.on_log("action", f'Pointed at "{marked.name}"')
+                            history.append(f'annotated #{marked.id} "{marked.name}"')
+                            guided = True
+                            executed_in_step += 1
+                            continue
                         ax, ay = self._resolve_coordinates(action, bundle.frame)
                         sw, sh = get_primary_screen_size()
                         w_raw = float(action.get("w", 140))
@@ -1020,8 +1336,7 @@ class AgentController:
                             ah = int(round((h_raw / 1000.0) * (bundle.frame.height if bundle.frame else sh)))
                         else:
                             aw, ah = int(round(w_raw)), int(round(h_raw))
-                        label = str(action.get("text") or "")
-                        shape = str(action.get("shape") or "box").lower()
+                        guided = True
                         self._cb.on_annotation(ax, ay, max(40, aw), max(24, ah), label, shape)
                         self._cb.on_log("action", f'Annotate ({shape}) "{label}" at ({ax},{ay})')
                         history.append(f'annotate({shape}, "{label}")')
@@ -1108,11 +1423,35 @@ class AgentController:
                         drag_labels = f"#{src.id} {src.name} into #{dst.id} {dst.name}"
                         action = dict(op="drag", x1=src.cx, y1=src.cy, x2=dst.cx, y2=dst.cy, normalized=False)
                         op = "drag"
+                    if guide and op not in ("scroll", "focus_window"):
+                        history.append(
+                            "GUIDE MODE: nothing was clicked or typed. The user only wants to be shown. "
+                            'Use annotate on the control, then say, then done.'
+                        )
+                        self._cb.on_log("system", "Showing only, so nothing was clicked")
+                        executed_in_step += 1
+                        break
+                    # A stray select-all or clear in an open document would erase it. Allow it only when asked.
+                    if doc_excerpt and not _WHOLE_DOC_RE.search(current_goal):
+                        chord = str(action.get("keys", action.get("key", ""))).strip().lower()
+                        wipes = op == "type_id" and field.role == "doc" and bool(action.get("clear"))
+                        if recent_sigs and recent_sigs[-1] == "hotkey:Hotkey ctrl+a":
+                            wipes = wipes or op in ("type", "type_id") or chord in ("delete", "backspace", "ctrl+x", "ctrl+v")
+                        if wipes:
+                            await asyncio.to_thread(self._executor.hotkey, "ctrl+end")  # drop any selection
+                            recent_sigs.append("guard:document")
+                            self._cb.on_log("warn", "Kept your document. That step would have replaced all of its text.")
+                            history.append(
+                                "BLOCKED: that would erase the whole document. Use replace_text with the exact old text "
+                                "from DOCUMENT_TEXT, or press ctrl+end and type to append."
+                            )
+                            executed_in_step += 1
+                            break
                     if not self._cb.allow_action(action, bundle):
                         final_outcome = Outcome.BLOCKED
-                        final_summary = f"Scope violation: {op}"
-                        self._cb.on_log("warn", f"Outside allowed window or action scope: {op}")
-                        self._cb.on_state("idle", "Scope violation")
+                        final_summary = f"Outside the allowed windows: {op}"
+                        self._cb.on_log("warn", final_summary)
+                        self._cb.on_state("idle", final_summary)
                         task_finished = True
                         break
 
@@ -1120,7 +1459,11 @@ class AgentController:
                     resolved_xy = None
                     if op == "click":
                         resolved_xy = self._resolve_coordinates(action, bundle.frame)
-                    risk = assess_action_risk(action, bundle.uia, self._cfg.safety, resolved_xy=resolved_xy)
+                    judged = action
+                    if op == "drag":
+                        dx, dy = self._resolve_coordinates(action, bundle.frame, "x2", "y2")
+                        judged = {**action, "x2": dx, "y2": dy, "normalized": False}
+                    risk = assess_action_risk(judged, bundle.uia, self._cfg.safety, resolved_xy=resolved_xy)
 
                     if risk.requires_confirm:
                         self._monitor.set_agent_acting(False)
@@ -1129,30 +1472,35 @@ class AgentController:
                         self._confirm_approved = False
                         if risk.target_rect:
                             l, t, r, b = risk.target_rect
-                            self._cb.on_highlight(l, t, r, b, f"CONFIRM: {risk.category.upper()}", "#ff4d6d")
+                            self._cb.on_highlight(l, t, r, b, "Waiting for you", "confirm")
                         self._cb.on_state("confirm", risk.reason)
                         self._cb.on_confirm_needed(risk)
-                        self._cb.on_speak(f"Confirm {risk.category}: {risk.reason}. Say yes to approve or no to cancel.")
+                        self._cb.on_speak(f"{risk.reason}. Say yes to go ahead, or no to cancel.")
 
                         # Wait asynchronously for user confirmation
                         approved = await asyncio.to_thread(self._wait_confirm)
                         if not approved or self._monitor.abort_event.is_set():
                             final_outcome = Outcome.DENIED
                             final_summary = f"Cancelled: {risk.action_summary}"
-                            self._cb.on_log("warn", f"Cancelled high-risk action: {risk.action_summary}")
-                            self._cb.on_state("idle", "Action cancelled by user")
+                            self._cb.on_log("warn", final_summary)
+                            self._cb.on_state("idle", "Cancelled, nothing was sent")
                             task_finished = True
                             break
-                        if op in ("type_id", "click_id", "click"):
+                        if op not in ("open_app", "open_url") and bundle.uia.window:
+                            # Clicking Approve gave the HUD focus. Hand it back, then check that the
+                            # approved target is still there before touching it.
+                            await asyncio.to_thread(focus_window_by_hwnd, bundle.uia.window.hwnd)
+                            await asyncio.sleep(0.06)
                             current = await asyncio.to_thread(self._uia.snapshot)
-                            if (current.error or current.window != bundle.uia.window or
-                                    current.elements != bundle.uia.elements):
+                            if not approved_target_unchanged(bundle.uia, current, action, resolved_xy, risk.category):
                                 final_outcome = Outcome.BLOCKED
-                                final_summary = "Target changed during confirmation"
-                                self._cb.on_state("idle", "Target changed during confirmation. Stopped.")
+                                final_summary = "The screen changed while waiting, so nothing was sent"
+                                self._cb.on_log("warn", final_summary)
+                                self._cb.on_state("idle", final_summary)
                                 task_finished = True
                                 break
-                        self._cb.on_state("acting", f"Approved: {risk.action_summary}")
+                        self._cb.on_state("acting", risk.action_summary)
+                        await self._wait_mouse_still()  # the hand that clicked Approve is still on the mouse
                         self._monitor.set_agent_acting(True)
 
                     # Guard repeated mutations gracefully: warn & recover first, hard-stop only after consecutive repeats
@@ -1209,6 +1557,23 @@ class AgentController:
                         ok, note = await asyncio.to_thread(
                             self._dispatch_action, action, bundle.uia, bundle.frame, bool(direct) and not risk.requires_confirm
                         )
+                    if op != "wait":
+                        chord = str(action.get("keys", action.get("key", ""))).strip().lower()
+                        records.append(
+                            ActionRecord(
+                                op=op,
+                                ok=ok,
+                                note=note,
+                                role=target.role if target else "",
+                                name=target.name if target else "",
+                                text=str(action.get("text") or action.get("name") or action.get("url")
+                                         or action.get("query") or chord),
+                                submits=bool(action.get("enter")) or chord == "enter",
+                                is_password=bool(target and target.is_password),
+                                checked_before=target.checked if target else None,
+                                texts_before=frozenset(cur_text_set),
+                            )
+                        )
                     selection = None
                     after_item_select = bool(ok and op == "click_id" and target and target.role == "item")
                     if drag_labels:
@@ -1246,11 +1611,11 @@ class AgentController:
                     )
                     _emit_mission(
                         "running",
-                        f"Step {step} · {tier_used} · {note[:54]}",
+                        note[:80],
                         bound=(f"{bundle.uia.window.process_name.replace('.exe','')} › {bundle.uia.window.title[:38]}" if bundle.uia.window else ""),
                     )
 
-                    if not ok and direct:
+                    if not ok and direct and not self._monitor.abort_event.is_set():
                         final_outcome = Outcome.FAILED
                         final_summary = "Input failed"
                         self._cb.on_state("idle", "Input failed, stopped command sequence")
@@ -1395,8 +1760,10 @@ class AgentController:
                     )
                 )
 
-                if task_finished or self._monitor.abort_event.is_set():
+                if task_finished:
                     break
+                if self._monitor.abort_event.is_set():
+                    continue  # paused or stopped: the top of the loop decides which
 
                 # If user steered mid-batch, jump straight to next step without waiting
                 if self._batch_cancel.is_set():
@@ -1478,8 +1845,8 @@ class AgentController:
             self._is_running = False
             if self._monitor.abort_event.is_set():
                 final_outcome = Outcome.INTERRUPTED
-                final_summary = "Input interrupted"
-                self._cb.on_state("idle", "Input interrupted")
+                final_summary = self._stop_reason or "Stopped"
+                self._cb.on_state("override" if final_summary == "You took over" else "idle", final_summary)
             try:
                 fg_end = get_foreground_window_info()
                 win_desc = f"{fg_end.title[:60]} ({fg_end.process_name})" if fg_end else ""
@@ -1499,7 +1866,7 @@ class AgentController:
                     }
                 )
                 _emit_mission(
-                    status="done" if final_outcome in (Outcome.VERIFIED, Outcome.INPUT_SENT) else "warn",
+                    status="done" if final_outcome in (Outcome.VERIFIED, Outcome.REPORTED, Outcome.INPUT_SENT) else "warn",
                     detail=final_summary or final_outcome.value,
                     bound=win_desc,
                 )
@@ -1516,6 +1883,43 @@ class AgentController:
             return self._confirm_approved
         finally:
             self._awaiting_confirm = False
+
+    def _replace_text(self, action: dict[str, Any], uia_snap) -> tuple[bool, str]:
+        """Edit part of an open document, then read the document back to prove only that part changed."""
+        find = str(action.get("find", ""))
+        new = str(action.get("replace", ""))
+        window, doc = uia_snap.window, _editable_doc(uia_snap)
+        if not find or find == new:
+            return False, "replace_text needs the exact current text and a different replacement"
+        if window is None or doc is None:
+            return False, "No editable document is open here"
+        before = self._uia.read_document(window, doc)
+        if not isinstance(before, str):
+            return False, "This editor cannot be read directly. Use ctrl+h instead"
+        count = before.count(find)
+        if count == 0:
+            return False, f'"{find[:48]}" is not in the document. Copy the text exactly from DOCUMENT_TEXT'
+        if count > 1 and not action.get("all"):
+            return False, f'"{find[:48]}" appears {count} times. Include more of the line, or set all:true'
+        if "\n" in find or count > 50 or (count > 1 and find in new):
+            return False, "Too complex for replace_text. Edit one line at a time or use ctrl+h"
+        if not doc.is_focused and self._uia.focus_element(window, doc, self._monitor.abort_event.is_set) is not True:
+            if not self._executor.click(doc.cx, doc.cy, glide_ms=0):
+                return False, "Aborted"
+        self._cb.on_highlight(*doc.rect, "Editing", "target")
+        for _ in range(count):
+            if self._monitor.abort_event.is_set() or not self._uia.select_text(window, doc, find):
+                return False, "Could not select the text, so the edit may be incomplete"
+            fg = get_foreground_window_info()
+            if not fg or fg.hwnd != window.hwnd:
+                return False, "Window changed, refresh before input"
+            if not (self._executor.type_document(new) if new else self._executor.press_key("delete")):
+                return False, "Typing was interrupted"
+            time.sleep(0.05)
+        after = self._uia.read_document(window, doc)
+        if not isinstance(after, str) or after.rstrip() != before.replace(find, new).rstrip():
+            return False, "The document does not match the intended edit. Check it before saving"
+        return True, summarize_action(action)
 
     def _dispatch_action(self, action: dict[str, Any], uia_snap, frame: CapturedFrame | None, fresh: bool = False) -> tuple[bool, str]:
         op = action.get("op", "")
@@ -1540,6 +1944,9 @@ class AgentController:
             return self._executor.open_url(str(action.get("url", "")), prefer_browser=prefer)
         if op == "focus_window":
             return self._executor.focus_window(str(action.get("query", "")))
+
+        if op == "replace_text":
+            return self._replace_text(action, uia_snap)
 
         if op in ("click_id", "type_id"):
             try:
@@ -1610,7 +2017,7 @@ class AgentController:
                     else:
                         return False, "Aborted during scroll nudge"
             l, t, r, b = el.rect
-            self._cb.on_highlight(l, t, r, b, el.name or f"#{el.id}", "#00e5ff")
+            self._cb.on_highlight(l, t, r, b, el.name, "target")
             self._cb.on_reticle(el.cx, el.cy, el.name or f"#{el.id}")
             clicks = int(action.get("clicks", 1))
             btn = str(action.get("button", "left"))

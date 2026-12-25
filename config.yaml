@@ -73,11 +73,7 @@ safety:
 ui:
   toggle_hud_hotkey: "alt+space"
   exclude_from_capture: true
-  show_edge_glow: true
   show_reticles: true
-  show_telemetry: true
-  reticle_duration_ms: 780
-  annotation_duration_ms: 4800
 
 planner:
   # "auto" = 0ms pure reflex on crisp commands, 1-shot milestone checklist on long multi-app paragraphs (240+ chars)

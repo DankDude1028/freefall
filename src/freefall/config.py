@@ -99,11 +99,7 @@ class SafetyConfig(BaseModel):
 class UIConfig(BaseModel):
     toggle_hud_hotkey: str = "alt+space"
     exclude_from_capture: bool = True
-    show_edge_glow: bool = True
     show_reticles: bool = True
-    show_telemetry: bool = True
-    reticle_duration_ms: int = 700
-    annotation_duration_ms: int = 4500
 
 
 class PlannerConfig(BaseModel):

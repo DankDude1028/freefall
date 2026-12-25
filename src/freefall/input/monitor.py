@@ -44,6 +44,10 @@ VK_LMENU = 0xA4
 VK_RMENU = 0xA5
 VK_S = 0x53
 
+_MODIFIER_KEYS = frozenset(
+    (VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_MENU, VK_LMENU, VK_RMENU)
+)
+
 HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
@@ -104,6 +108,9 @@ class HardwareSafetyMonitor:
         self._on_toggle_hud = on_toggle_hud
 
         self.abort_event = threading.Event()
+        # When the person last touched the mouse or keyboard, and last clicked or typed.
+        self.last_human_input: float = 0.0
+        self.last_human_commit: float = 0.0
         self._agent_acting = False
         self._mouse_anchor: tuple[int, int] | None = None
         self._last_esc_t: float = 0.0
@@ -155,10 +162,14 @@ class HardwareSafetyMonitor:
         self._thread_id = int(kernel32.GetCurrentThreadId())
 
         def _mouse_cb(n_code: int, w_param: int, l_param: int) -> int:
-            if n_code >= 0 and self._agent_acting and not self.abort_event.is_set():
+            if n_code >= 0:
                 info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                 injected = bool(info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED))
                 if not injected:
+                    self.last_human_input = time.perf_counter()
+                    if w_param in (WM_LBUTTONDOWN, WM_RBUTTONDOWN):
+                        self.last_human_commit = self.last_human_input
+                if not injected and self._agent_acting and not self.abort_event.is_set():
                     if w_param in (WM_LBUTTONDOWN, WM_RBUTTONDOWN):
                         self.abort_event.set()
                         self._agent_acting = False
@@ -195,6 +206,7 @@ class HardwareSafetyMonitor:
                         self._shift_down = is_down
 
                     if is_down:
+                        self.last_human_input = time.perf_counter()
                         # Double-Esc kill switch
                         if vk == VK_ESCAPE:
                             now = time.perf_counter()
@@ -224,24 +236,17 @@ class HardwareSafetyMonitor:
                             self._fire_async(self._on_toggle_hud)
                             return 1  # swallow Alt+Space so Windows system menu doesn't pop up
 
+                        elif vk not in _MODIFIER_KEYS and not self._agent_acting:
+                            self.last_human_commit = self.last_human_input
+
                         # Physical typing override (matches Skydive): any non-modifier physical keypress yields control
                         elif (
                             self._keyboard_override
                             and self._agent_acting
                             and not self.abort_event.is_set()
-                            and vk
-                            not in (
-                                VK_CONTROL,
-                                VK_LCONTROL,
-                                VK_RCONTROL,
-                                VK_SHIFT,
-                                VK_LSHIFT,
-                                VK_RSHIFT,
-                                VK_MENU,
-                                VK_LMENU,
-                                VK_RMENU,
-                            )
+                            and vk not in _MODIFIER_KEYS
                         ):
+                            self.last_human_commit = self.last_human_input
                             self.abort_event.set()
                             self._agent_acting = False
                             self._fire_async(self._on_human_override, "Physical keyboard typing")

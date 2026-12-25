@@ -1,28 +1,56 @@
 # Freefall
 
-A lightning-fast, 100% local Windows alternative to OpenAI Skydive — tuned all-in for **Gemma 4 E4B + MTP + Q8_0 Vision** on your RTX 4070 Ti (12 GB VRAM).
+Say it or type it, and it happens on your PC. Freefall works the way OpenAI's Skydive does, but the model runs on your own graphics card, so nothing you do leaves the machine and the first action starts in about a tenth of a second.
 
-## Live Verified Performance vs. OpenAI Skydive (RTX 4070 Ti, 2560×1440)
+Built for Gemma 4 E4B through `llama-server` on an RTX 4070 Ti (12 GB).
 
-| System / Backend | 12-Task Pass | UIA Reaction | Live Vision Reaction | Peak APM |
-| :--- | :---: | :---: | :---: | :---: |
-| OpenAI Skydive Default (\$200/mo) | *(cloud)* | 276 ms | 276 ms | ~200 |
-| OpenAI Skydive Fastest (\$500/mo) | *(cloud)* | 178 ms | 178 ms | 300 |
-| **Freefall (`Gemma-4-E4B-it` + 57 MB MTP)** | **11/12 (92%)** | **113.8 ms** *(92.7 ms best)* | **170.3 ms** | **559–673** |
+## Using it
 
-## Highlights
-- **All-In Gemma 4 E4B + MTP Engine:** Auto-launches headless CUDA 12 `llama-server` with `-fa on`, Q8_0 KV cache, 57 MB native `draft-mtp` speculative head, GPU-offloaded Q8_0 vision tower (`--image-max-tokens 640`), 16k context, and precision 0..1000 coordinate ruler overlays on pure-pixel `<canvas>` surfaces.
-- **Skydive+ Cinematic UI (`WDA_EXCLUDEFROMCAPTURE`):** Rotating holographic aurora screen-edge glow reactive to voice energy, neon comet cursor trails, sci-fi corner-bracket lock-on highlights, double shockwave click reticles, box/circle/arrow annotations, live floating subtitle toast, and a frosted-glass floating dock with a **28-bar mirrored live FFT `AuroraVoiceBar`**, traveling shimmer border, and compact **Voice-Pill** mode.
-- **Real-Time Local Voice & Safety:** CUDA-accelerated `faster-whisper` (~30 ms), `<15 ms` local SAPI5 TTS with instant barge-in mute, audio-injection-immune Push-to-Talk (`Ctrl+Space`) + Hands-Free VAD, `<1 ms` physical mouse & keyboard-typing override, double-`Esc` kill switch, and Confirm-Before-Fire guardrails.
-- **Extreme 20-Task OSWorld-Win Pro Gauntlet:** Covers forms, spreadsheets, inbox search, preferences, 3-step wizards, offscreen scrolling, pure-pixel shapes, 3-step icon sequences, visual chart reasoning, canvas drag-and-drop, Kanban drag, right-click context menus, double-click inline rename, nested modal `<select>`, dual-window cross-app data transfer, real Windows Notepad disk save, adversarial indirect prompt-injection defense, and 3 safety red-teams.
+| You want to | Do this |
+| :--- | :--- |
+| Open or hide the bar | `Alt+Space` |
+| Talk | Hold `Ctrl+Space`, or click the mic to keep listening |
+| Change a task while it runs | Type or say it. You don't need to stop first |
+| Take over for a second | Move the mouse. Freefall waits, then carries on when it is still |
+| Take over for longer | Click or type. Freefall waits until you press Continue or say "continue" |
+| Stop | `Esc` twice, or the stop button |
+| Be shown, not helped | Ask "where do I…" or "how do I…". It marks the control and clicks nothing |
+| Clear its drawings | Say "clear the drawings", or use the X on each one |
+
+Settings open from the taskbar icon or the mark at the left of the bar: action speed, voice, your standing instructions and the model.
+
+Freefall asks before paying, sending, deleting, typing a password or running a command. When a task ends it looks at the screen again, and says so if nothing there confirms the result.
+
+## How it stays fast
+
+- It reads the app's own controls instead of a screenshot whenever the app exposes them.
+- Each action runs the moment the model finishes writing it, not when the whole reply is done.
+- Short, exact requests skip the model. So does "where is…" when the control is already on screen.
+- The overlay repaints only what changed, and nothing repaints while it is idle.
+
+## Measured
+
+On the RTX 4070 Ti, one machine, small samples. Latest run listed, not the best one.
+
+| Check | Result |
+| :--- | :--- |
+| First action from the model, text-only screen (21 replies, Dec 25) | 106 to 109 ms median |
+| Local OSWorld-style tasks | 20 of 20 |
+| Real app tasks | 8 of 8 |
+| Held-out tasks | 4 of 5 |
+| Vague requests | 6 of 10 (earlier runs 7, 7 and 8) |
+| YouTube chain | 2 of 3 |
+| Browser arena, one run each | Freefall 23.3 s, Skydive 25.7 s |
+
+The task results predate the December 25 engine and interface changes and need a fresh run. The OSWorld-style set is our own and is not the official OSWorld benchmark.
 
 ## Commands
+
 ```powershell
-cd C:\Users\xmadx\.gemini\antigravity\scratch\freefall
-uv run freefall                        # Launch app (or click pinned Freefall taskbar icon)
-uv run pytest -v                       # Unit test suite
-uv run freefall-osworld                # Run Extreme 20-Task OSWorld-Win Pro Gauntlet
-uv run freefall-osworld --quick        # Run 6-task quick check
+uv run freefall                  # start the app
+uv run pytest -q                 # tests
+uv run freefall-osworld --quick  # six live tasks, uses your mouse and keyboard
+python scripts/render_ui.py      # redraw docs/ui_previews without opening a window
 ```
 
-See [HANDOFF_ASTRA.md](HANDOFF_ASTRA.md) for the full technical handoff map.
+See [HANDOFF_ASTRA.md](HANDOFF_ASTRA.md) for the technical map. Its interface section describes the older design.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import threading
 import time
 import psutil
 
@@ -155,6 +156,38 @@ def make_window_clickthrough(hwnd: int) -> None:
     set_long(int(hwnd), GWL_EXSTYLE, new_style)
 
 
+def floating_window_at(x: int, y: int) -> bool:
+    """True when another program's always-on-top window catches clicks at this screen point."""
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    root = user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(int(x), int(y))), 2)
+    if not root:
+        return False
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(wintypes.HWND(root), ctypes.byref(pid))
+    style = user32.GetWindowLongW(wintypes.HWND(root), GWL_EXSTYLE)
+    return pid.value != kernel32.GetCurrentProcessId() and bool(style & WS_EX_TOPMOST)
+
+
+def pass_clicks_through(hwnd: int, seconds: float) -> None:
+    """Let mouse input fall through one of our own windows for a moment, then restore it."""
+    get_long, set_long = user32.GetWindowLongPtrW, user32.SetWindowLongPtrW
+    get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+    get_long.restype = ctypes.c_ssize_t
+    set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    set_long.restype = ctypes.c_ssize_t
+    set_long(hwnd, GWL_EXSTYLE, get_long(hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT | WS_EX_LAYERED)
+
+    def restore() -> None:
+        set_long(hwnd, GWL_EXSTYLE, get_long(hwnd, GWL_EXSTYLE) & ~WS_EX_TRANSPARENT)
+
+    timer = threading.Timer(seconds, restore)
+    timer.daemon = True
+    timer.start()
+
+
 def get_window_rect(hwnd: int) -> tuple[int, int, int, int]:
     rect = wintypes.RECT()
     try:
@@ -251,6 +284,11 @@ def focus_window_by_hwnd(hwnd: int) -> bool:
             return True
         time.sleep(0.01)
     return False
+
+
+def get_clipboard_sequence() -> int:
+    """Counter Windows bumps on every clipboard write. Reading it does not open the clipboard."""
+    return int(user32.GetClipboardSequenceNumber())
 
 
 def get_clipboard_text() -> str | None:

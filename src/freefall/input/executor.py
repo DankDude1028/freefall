@@ -7,10 +7,12 @@ from ctypes import wintypes
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
 import time
+from typing import Callable
 import webbrowser
 
 from freefall.win32_utils import (
@@ -215,6 +217,30 @@ APP_ALIASES: dict[str, list[str]] = {
 }
 
 
+def window_match_score(query: str, title: str, process: str) -> int:
+    """Rank how well a window answers `query`; 0 means no match.
+
+    An app's own name beats a page that merely mentions it, so "slack" picks Slack rather than
+    a browser tab about Slack.
+    """
+    q = query.strip().lower()
+    t = title.strip().lower()
+    p = process.strip().lower().removesuffix(".exe")
+    if not q:
+        return 0
+    if t == q:
+        return 6
+    if p == q.removesuffix(".exe") or p.replace(" ", "") == q.replace(" ", ""):
+        return 5
+    if t.endswith((f"- {q}", f"| {q}")):
+        return 4
+    if t.startswith(q):
+        return 3
+    if re.search(rf"\b{re.escape(q)}\b", t):
+        return 2
+    return 1 if q in f"{t} {p}" else 0
+
+
 def screen_to_absolute(x: int, y: int) -> tuple[int, int]:
     """Map desktop pixel coordinates into Win32 0..65535 virtual-desktop space."""
     vx, vy, vw, vh = get_virtual_screen_rect()
@@ -242,6 +268,11 @@ class InputExecutor:
 
     def __init__(self, abort_event: threading.Event | None = None) -> None:
         self._abort = abort_event or threading.Event()
+        self._before_pointer: Callable[[list[tuple[int, int]]], None] = lambda points: None
+
+    def set_pointer_guard(self, guard: Callable[[list[tuple[int, int]]], None]) -> None:
+        """Call `guard` with the screen points about to be hit, so our own windows can get out of the way."""
+        self._before_pointer = guard
 
     def set_abort_event(self, event: threading.Event) -> None:
         self._abort = event
@@ -312,6 +343,7 @@ class InputExecutor:
         clicks: int = 1,
         glide_ms: int = 35,
     ) -> bool:
+        self._before_pointer([(x, y)])
         if not self.move_to(x, y, glide_ms=glide_ms):
             return False
 
@@ -337,6 +369,7 @@ class InputExecutor:
         return True
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 160) -> bool:
+        self._before_pointer([(x1, y1), (x2, y2)])
         if not self.move_to(x1, y1, glide_ms=30):
             return False
         _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTDOWN, 0, 0))])
@@ -357,6 +390,7 @@ class InputExecutor:
         if self._aborted():
             return False
         if x is not None and y is not None:
+            self._before_pointer([(x, y)])
             if not self.move_to(x, y, glide_ms=20):
                 return False
         # Standard Windows wheel notch = 120
@@ -667,13 +701,12 @@ class InputExecutor:
         q = query.strip().lower()
         if not q:
             return False, "Missing window query"
-        windows = list_visible_windows()
         best = None
-        for win in windows:
-            hay = f"{win.title} {win.process_name}".lower()
-            if q in hay:
-                best = win
-                break
+        best_score = 0
+        for win in list_visible_windows():
+            score = window_match_score(q, win.title, win.process_name)
+            if score > best_score:  # ties keep the most recently used window
+                best, best_score = win, score
         if best is None:
             return False, f"No open window matching '{query}'"
         ok = focus_window_by_hwnd(best.hwnd)

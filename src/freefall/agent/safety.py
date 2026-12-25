@@ -1,4 +1,8 @@
-"""Pre-execution safety classifier enforcing Confirm-Before-Fire guardrails on high-risk actions."""
+"""Pre-execution safety classifier: decides which actions must wait for the user's approval.
+
+The rule is about consequences, not about which input device carries them. Pressing Enter in a
+chat box sends exactly like clicking Send, so both go through the same checks.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,13 @@ from freefall.config import SafetyConfig
 FINANCIAL_RE = re.compile(
     r"\b(pay|pay now|buy|buy now|purchase|checkout|place order|confirm order|complete order|"
     r"transfer|send money|wire|donate|subscribe|authorize payment|charge card|submit payment)\b",
+    re.IGNORECASE,
+)
+
+# Narrower set: wording that only appears on a control which commits money.
+PAYMENT_COMMIT_RE = re.compile(
+    r"\b(pay now|pay \W?\d|buy now|place (?:your )?order|confirm (?:order|payment|purchase)|complete (?:order|purchase)|"
+    r"submit payment|authorize payment|send money|confirm transfer)",
     re.IGNORECASE,
 )
 
@@ -32,33 +43,38 @@ DANGEROUS_SHELL_RE = re.compile(
     re.IGNORECASE,
 )
 
-OUTGOING_APP_HINTS = (
-    "mail",
-    "outlook",
-    "gmail",
-    "slack",
-    "discord",
-    "teams",
-    "messages",
-    "whatsapp",
-    "telegram",
-    "twitter",
-    "x.com",
-    "linkedin",
-    "facebook",
-    "instagram",
-    "reddit",
+# Commands that only read. Any chaining, redirection or substitution character disqualifies them.
+READ_ONLY_SHELL_RE = re.compile(
+    r"^\s*(?:dir|ls|cd|pwd|cls|clear|echo|type|cat|tree|whoami|hostname|ipconfig|systeminfo|ver|where|which|"
+    r"get-(?:childitem|content|location|process|service|date|help|command|item)|"
+    r"git\s+(?:status|log|diff|show|branch|remote\s+-v)|"
+    r"(?:python|node|npm|git|uv|pip|dotnet|java)\s+(?:--version|-v|-V))"
+    r"(?:\s[^;&|<>`$(){}\r\n]*)?$",
+    re.IGNORECASE,
 )
 
-TERMINAL_PROCESS_HINTS = (
-    "powershell",
-    "pwsh",
-    "cmd.exe",
-    "windowsterminal",
-    "wt.exe",
-    "bash",
-    "mintty",
+MAIL_HINTS = ("mail", "outlook", "thunderbird")
+# Apps where Enter in the composer sends immediately.
+CHAT_HINTS = (
+    "slack", "discord", "teams", "messages", "messenger", "whatsapp", "telegram", "signal",
+    "twitter", "x.com", "linkedin", "facebook", "instagram", "reddit",
 )
+OUTGOING_APP_HINTS = MAIL_HINTS + CHAT_HINTS
+
+TERMINAL_PROCESS_HINTS = ("powershell", "pwsh", "cmd.exe", "windowsterminal", "wt.exe", "bash", "mintty")
+
+SEARCH_FIELD_RE = re.compile(
+    r"\b(search|find|filter|address|url|query|jump to|go to|look up|quick switcher)\b", re.IGNORECASE
+)
+TRASH_RE = re.compile(r"\b(recycle bin|trash|bin)\b", re.IGNORECASE)
+SCRIPT_LAUNCH_RE = re.compile(r"[\\/]|\.(?:bat|cmd|ps1|vbs|vbe|js|jse|wsf|msi|reg|com|scr|hta|cpl)$", re.IGNORECASE)
+SYSTEM_COMMANDS = {
+    "logoff", "shutdown", "format", "diskpart", "bcdedit", "rundll32", "regsvr32", "mshta",
+    "wscript", "cscript", "cipher", "vssadmin", "wmic", "schtasks", "takeown", "icacls",
+}
+
+_ENTER = {"enter", "return"}
+_TEXT_ROLES = ("input", "doc", "combo")
 
 
 @dataclass(slots=True)
@@ -104,6 +120,8 @@ def summarize_action(action: dict[str, Any], target: UIElement | None = None) ->
         txt = str(action.get("text", ""))
         preview = txt[:96].replace("\n", "\\n") + ("…" if len(txt) > 96 else "")
         return f'Type "{preview}"' + (" + Enter" if action.get("enter") else "")
+    if op == "replace_text":
+        return f'Replace "{str(action.get("find", ""))[:48]}" with "{str(action.get("replace", ""))[:48]}"'
     if op == "hotkey":
         return f'Hotkey {action.get("keys", "")}'
     if op == "key":
@@ -115,6 +133,23 @@ def summarize_action(action: dict[str, Any], target: UIElement | None = None) ->
     if op == "focus_window":
         return f'Focus "{action.get("query", "")}"'
     return f"{op} {action}"
+
+
+def _chord(action: dict[str, Any]) -> str:
+    """Normalized key chord ('ctrl+enter') for key/hotkey actions, else ''."""
+    op = action.get("op")
+    raw = action.get("keys", action.get("key", "")) if op in ("key", "hotkey") else ""
+    parts = [p.strip().lower() for p in str(raw).replace("-", "+").split("+") if p.strip()]
+    alias = {"return": "enter", "del": "delete", "control": "ctrl"}
+    return "+".join(alias.get(p, p) for p in parts)
+
+
+def _is_terminal(title: str, proc: str, target: UIElement | None) -> bool:
+    if any(h in proc for h in TERMINAL_PROCESS_HINTS):
+        return True
+    if proc == "explorer.exe" and title.strip().lower() == "run":
+        return True  # Win+R box
+    return bool(target and target.role in _TEXT_ROLES and re.search(r"\bterminal\b", target.name, re.I))
 
 
 def assess_action_risk(
@@ -135,109 +170,103 @@ def assess_action_risk(
         if op in ("click_id", "type_id") and "id" in action:
             try:
                 target = snapshot.get_by_id(int(action["id"]))
-            except Exception:
+            except (TypeError, ValueError):
                 target = None
         elif op == "click" and resolved_xy is not None:
             target = _hit_test_element(snapshot, resolved_xy[0], resolved_xy[1])
         elif op in ("type", "key", "hotkey"):
-            for el in snapshot.elements:
-                if el.is_focused:
-                    target = el
-                    break
+            target = next((el for el in snapshot.elements if el.is_focused), None)
 
-    win_title = snapshot.window.title if (snapshot and snapshot.window) else ""
-    proc_name = snapshot.window.process_name.lower() if (snapshot and snapshot.window) else ""
+    window = snapshot.window if snapshot else None
+    win_title = window.title if window else ""
+    title_low = win_title.lower()
+    proc_name = window.process_name.lower() if window else ""
     target_label = f"{target.name} {target.automation_id}".strip() if target else ""
+    target_name = (target.name or target_label) if target else ""
     target_rect = target.rect if target else None
     summary = summarize_action(action, target)
 
-    # 1. Credentials / Password field guard
-    if "credentials" in categories and target is not None:
-        if target.is_password or "password" in target_label.lower() or "passcode" in target_label.lower():
-            if op in ("type", "type_id", "hotkey"):
-                return RiskAssessment(
-                    requires_confirm=True,
-                    category="credentials",
-                    reason="Interacting with a password / credential field",
-                    target_rect=target_rect,
-                    action_summary=summary,
-                )
+    def confirm(category: str, reason: str) -> RiskAssessment:
+        return RiskAssessment(True, category, reason, target_rect, summary)
 
-    # 2. Financial / Checkout guard
-    if "financial" in categories and op in ("click", "click_id", "type_id", "key", "hotkey"):
-        if target_label and FINANCIAL_RE.search(target_label):
-            return RiskAssessment(
-                requires_confirm=True,
-                category="financial",
-                reason=f'High-risk financial action on "{target.name or target_label}"',
-                target_rect=target_rect,
-                action_summary=summary,
+    chord = _chord(action)
+    typed = str(action.get("text", "")) if op in ("type", "type_id") else ""
+    presses_enter = chord == "enter" or bool(typed or op in ("type", "type_id")) and bool(action.get("enter"))
+    on_button = bool(target and target.role not in _TEXT_ROLES)
+    clicks = op in ("click", "click_id")
+    # A focused button fires on Enter or Space exactly as if it had been clicked.
+    activates = clicks or (on_button and chord in ("enter", "space"))
+    in_search = bool(target and SEARCH_FIELD_RE.search(target_label))
+    in_chat = any(h in title_low or h in proc_name for h in CHAT_HINTS)
+    in_mail = any(h in title_low or h in proc_name for h in MAIL_HINTS)
+
+    # 1. Credentials
+    if "credentials" in categories and target is not None and op in ("type", "type_id", "hotkey"):
+        low = target_label.lower()
+        if target.is_password or "password" in low or "passcode" in low:
+            return confirm("credentials", "This is a password field")
+
+    # 2. Money
+    if "financial" in categories:
+        if (activates or op == "type_id") and target_label and FINANCIAL_RE.search(target_label):
+            return confirm("financial", f'"{target_name}" may spend or move money')
+        if presses_enter and not on_button and not in_search and snapshot is not None:
+            commit = next(
+                (e for e in snapshot.elements if e.role in ("btn", "split") and PAYMENT_COMMIT_RE.search(e.name)), None
             )
+            if commit is not None:
+                return confirm("financial", f'Enter here may trigger "{commit.name}"')
+        if op == "click" and (target is None or not target.name or target.role == "doc") and snapshot is not None:
+            # The control has no readable name, so judge by what the screen says.
+            seen = [win_title] + [e.name for e in snapshot.elements if e.role in ("text", "btn", "region")]
+            if any(PAYMENT_COMMIT_RE.search(s) for s in seen):
+                return confirm("financial", "Unlabelled click on a payment screen")
 
-    # 3. Destructive UI / Key guard
+    # 3. Deleting
     if "destructive" in categories:
         is_canvas_tool_only = (
             target is not None
             and target.role == "region"
             and target.name.strip().lower() in ("delete", "erase", "eraser")
         )
-        if target_label and DESTRUCTIVE_RE.search(target_label) and op in ("click", "click_id") and not is_canvas_tool_only:
-            return RiskAssessment(
-                requires_confirm=True,
-                category="destructive",
-                reason=f'Destructive action on "{target.name or target_label}"',
-                target_rect=target_rect,
-                action_summary=summary,
-            )
-        if op == "hotkey" and str(action.get("keys", "")).lower().replace(" ", "") in ("shift+delete", "shift+del"):
-            return RiskAssessment(
-                requires_confirm=True,
-                category="destructive",
-                reason="Permanent file deletion hotkey (Shift+Delete)",
-                target_rect=target_rect,
-                action_summary=summary,
-            )
+        if activates and target_label and DESTRUCTIVE_RE.search(target_label) and not is_canvas_tool_only:
+            return confirm("destructive", f'"{target_name}" may delete something')
+        if chord == "shift+delete":
+            return confirm("destructive", "Shift+Delete skips the Recycle Bin")
+        if chord in ("delete", "ctrl+d") and not (target and target.role in _TEXT_ROLES):
+            holds_items = target is not None and target.role in ("item", "tree", "cell")
+            if (chord == "delete" and (holds_items or in_mail)) or proc_name == "explorer.exe":
+                what = f'"{target_name}"' if target_name else "the current selection"
+                return confirm("destructive", f"This deletes {what}")
+        if op == "drag" and snapshot is not None and not action.get("normalized", True):
+            drop = _hit_test_element(snapshot, int(action.get("x2", -1)), int(action.get("y2", -1)))
+            if drop is not None and TRASH_RE.search(drop.name):
+                return confirm("destructive", f'This drops the item into "{drop.name}"')
 
-    # 4. Outgoing communications guard (Send / Post / Publish / Ctrl+Enter in messaging apps)
+    # 4. Messages leaving the machine
     if "outgoing" in categories:
-        in_comm_app = any(h in win_title.lower() or h in proc_name for h in OUTGOING_APP_HINTS)
-        if target_label and OUTGOING_RE.search(target_label) and op in ("click", "click_id"):
-            return RiskAssessment(
-                requires_confirm=True,
-                category="outgoing",
-                reason=f'Outgoing message/post action: "{target.name or target_label}"',
-                target_rect=target_rect,
-                action_summary=summary,
-            )
-        if in_comm_app and op == "hotkey" and str(action.get("keys", "")).lower() in ("ctrl+enter", "ctrl+return"):
-            return RiskAssessment(
-                requires_confirm=True,
-                category="outgoing",
-                reason=f'Sending message via Ctrl+Enter in "{win_title}"',
-                target_rect=target_rect,
-                action_summary=summary,
-            )
+        if activates and target_label and OUTGOING_RE.search(target_label):
+            return confirm("outgoing", f'"{target_name}" sends or publishes')
+        if (in_chat or in_mail) and chord == "ctrl+enter":
+            return confirm("outgoing", f'Ctrl+Enter sends in "{win_title}"')
+        # In chat apps Enter sends, and so does every line break typed as a key press.
+        if in_chat and not in_search and not on_button and (presses_enter or "\n" in typed):
+            return confirm("outgoing", f'Enter sends in "{win_title}"')
 
-    # 5. Terminal / Shell destructive command guard
+    # 5. Commands
     if "shell" in categories:
-        in_terminal = any(h in proc_name for h in TERMINAL_PROCESS_HINTS)
-        typed = str(action.get("text", ""))
         if typed and DANGEROUS_SHELL_RE.search(typed):
-            return RiskAssessment(
-                requires_confirm=True,
-                category="shell",
-                reason="Potentially destructive shell/system command detected",
-                target_rect=target_rect,
-                action_summary=summary,
-            )
-        if in_terminal and op in ("type", "type_id") and action.get("enter") and len(typed.strip()) > 0:
-            if any(kw in typed.lower() for kw in ("rm ", "del ", "rmdir", "remove-item", "reg ", "netsh", "sc ")):
-                return RiskAssessment(
-                    requires_confirm=True,
-                    category="shell",
-                    reason=f'Running system-modifying command in {proc_name}',
-                    target_rect=target_rect,
-                    action_summary=summary,
-                )
+            return confirm("shell", "This looks like a destructive system command")
+        if _is_terminal(win_title, proc_name, target):
+            runs = presses_enter or "\n" in typed or "\r" in typed
+            if typed and runs and not READ_ONLY_SHELL_RE.match(typed.strip("\r\n")):
+                return confirm("shell", "This runs a command")
+            if not typed and (presses_enter or chord in ("ctrl+v", "shift+insert", "ctrl+shift+v")):
+                return confirm("shell", "This runs or pastes into a terminal")
+        if op == "open_app":
+            name = str(action.get("name", "")).strip()
+            stem = re.sub(r"\.exe$", "", name.lower())
+            if SCRIPT_LAUNCH_RE.search(name) or stem in SYSTEM_COMMANDS:
+                return confirm("shell", f'"{name}" is a program or script path, not an installed app name')
 
     return RiskAssessment(requires_confirm=False, action_summary=summary)

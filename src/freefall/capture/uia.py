@@ -22,6 +22,7 @@ UIA_IsOffscreenPropertyId = 30022
 UIA_ValueValuePropertyId = 30045
 UIA_SelectionItemIsSelectedPropertyId = 30079
 UIA_ToggleToggleStatePropertyId = 30086
+UIA_TextPatternId = 10014
 
 TreeScope_Element = 0x1
 TreeScope_Subtree = 0x4
@@ -413,6 +414,7 @@ class UIAExtractor:
             cache_req.AddProperty(prop_id)
 
         self._invoke_interface = uia_mod.IUIAutomationInvokePattern
+        self._text_interface = uia_mod.IUIAutomationTextPattern
         self._uia = uia
         self._condition = condition
         self._cache_request = cache_req
@@ -615,6 +617,58 @@ class UIAExtractor:
 
         try:
             return self._executor.submit(do_focus).result(timeout=1)
+        except (OSError, AttributeError, ValueError, FutureTimeout):
+            return False
+
+    def _text_pattern(self, window: WindowInfo, target: UIElement):
+        """Resolve the TextPattern of the document or field occupying target.rect, or None."""
+        self._ensure_com()
+        root = self._uia.ElementFromHandle(window.hwnd)
+        matches = root.FindAllBuildCache(TreeScope_Subtree, self._condition, self._cache_request)
+        want = {"doc": 50030, "input": 50004}.get(target.role)
+        for i in range(matches.Length):
+            el = matches.GetElement(i)
+            r = el.CachedBoundingRectangle
+            if int(el.CachedControlType) == want and (r.left, r.top, r.right, r.bottom) == target.rect:
+                if el.CachedIsPassword:
+                    return None
+                pattern = el.GetCurrentPattern(UIA_TextPatternId)
+                return pattern.QueryInterface(self._text_interface) if pattern else None
+        return None
+
+    def read_document(self, window: WindowInfo, target: UIElement, max_chars: int = 200_000) -> str | None:
+        """Full text of a native document (newlines normalized), or None when it cannot be read whole."""
+
+        def do_read() -> str | None:
+            pattern = self._text_pattern(window, target)
+            if pattern is None:
+                return None
+            text = str(pattern.DocumentRange.GetText(max_chars + 1) or "")
+            if len(text) > max_chars:
+                return None
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+
+        try:
+            return self._executor.submit(do_read).result(timeout=1.0)
+        except (OSError, AttributeError, ValueError, FutureTimeout):
+            return None
+
+    def select_text(self, window: WindowInfo, target: UIElement, find: str) -> bool:
+        """Select the first exact, case-sensitive occurrence of `find` inside a native document."""
+
+        def do_select() -> bool:
+            pattern = self._text_pattern(window, target)
+            if pattern is None:
+                return False
+            found = pattern.DocumentRange.FindText(find, False, False)
+            if not found:
+                return False
+            found.Select()
+            picked = pattern.GetSelection()
+            return picked.Length == 1 and str(picked.GetElement(0).GetText(-1) or "") == find
+
+        try:
+            return self._executor.submit(do_select).result(timeout=1.0) is True
         except (OSError, AttributeError, ValueError, FutureTimeout):
             return False
 

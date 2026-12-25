@@ -18,6 +18,7 @@ op-body ::=
     "\"click_id\""      ws "," ws "\"id\"" ws ":" ws integer opt-click-args
   | "\"type_id\""       ws "," ws "\"id\"" ws ":" ws integer ws "," ws "\"text\"" ws ":" ws string opt-type-args
   | "\"drag_id\""       ws "," ws "\"from\"" ws ":" ws integer ws "," ws "\"to\"" ws ":" ws integer
+  | "\"replace_text\"" ws "," ws "\"find\"" ws ":" ws string ws "," ws "\"replace\"" ws ":" ws string opt-all
   | "\"open_app\""      ws "," ws "\"name\"" ws ":" ws string
   | "\"open_url\""      ws "," ws "\"url\"" ws ":" ws string opt-prefer-browser
   | "\"focus_window\""  ws "," ws "\"query\"" ws ":" ws string
@@ -37,12 +38,14 @@ op-body ::=
   | "\"read_clipboard\""
   | "\"set_clipboard\"" ws "," ws "\"text\"" ws ":" ws string
   | "\"remember\""      ws "," ws "\"key\"" ws ":" ws string ws "," ws "\"value\"" ws ":" ws string
+  | "\"annotate\""      ws "," ws "\"id\"" ws ":" ws integer opt-ann-args
   | "\"annotate\""      ws "," ws "\"x\"" ws ":" ws number ws "," ws "\"y\"" ws ":" ws number ws "," ws "\"w\"" ws ":" ws number ws "," ws "\"h\"" ws ":" ws number opt-ann-args
 
 opt-click-args    ::= (ws "," ws ("\"button\"" ws ":" ws ("\"left\"" | "\"right\"" | "\"middle\"") | "\"clicks\"" ws ":" ws ("1" | "2") | "\"normalized\"" ws ":" ws boolean)){0,3}
 opt-type-args     ::= (ws "," ws ("\"enter\"" ws ":" ws boolean | "\"clear\"" ws ":" ws boolean)){0,2}
 opt-prefer-browser ::= (ws "," ws "\"prefer_browser\"" ws ":" ws string)?
 opt-amount        ::= (ws "," ws "\"amount\"" ws ":" ws integer)?
+opt-all           ::= (ws "," ws "\"all\"" ws ":" ws boolean)?
 opt-enter         ::= (ws "," ws "\"enter\"" ws ":" ws boolean)?
 opt-norm          ::= (ws "," ws "\"normalized\"" ws ":" ws boolean)?
 opt-reason        ::= (ws "," ws "\"reason\"" ws ":" ws string)?

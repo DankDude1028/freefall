@@ -83,7 +83,7 @@ def main() -> int:
     except Exception:
         pass
 
-    parser = argparse.ArgumentParser(description="Freefall — Lightning-fast local Windows Skydive agent")
+    parser = argparse.ArgumentParser(description="Freefall: say it or type it, and it happens on your PC")
     parser.add_argument("--config", type=str, default=None, help="Path to config.yaml")
     parser.add_argument("--no-voice", action="store_true", help="Disable microphone / local Whisper STT")
     parser.add_argument(
@@ -109,10 +109,14 @@ def main() -> int:
     from freefall.input.monitor import HardwareSafetyMonitor
     from freefall.ui.hud import CommandHUD
     from freefall.ui.overlay import VisualOverlay
+    from freefall.ui import theme
+    from freefall.ui.settings import SettingsWindow
     from freefall.ui.signals import UISignals
     from freefall.voice.audio import VoicePipeline
     from freefall.voice.cues import SpatialSoundCues
     from freefall.voice.tts import LocalTTS
+    from freefall.win32_utils import get_window_rect, pass_clicks_through
+    from freefall.agent.memory import UserMemory
 
     cfg = load_config(args.config)
     if args.no_voice:
@@ -122,9 +126,21 @@ def main() -> int:
     if args.model:
         cfg.llm.model = args.model
 
+    # Choices made in Settings outlive a restart. config.yaml holds the defaults.
+    saved = UserMemory(cfg.memory.path or None, enabled=cfg.memory.enabled)
+    if saved.get_setting("speed") in ("turbo", "fast", "careful"):
+        cfg.speed.preset = saved.get_setting("speed")
+    if isinstance(saved.get_setting("spoken_replies"), bool):
+        cfg.voice.tts_enabled = saved.get_setting("spoken_replies")
+    if isinstance(saved.get_setting("sounds"), bool):
+        cfg.voice.sound_cues_enabled = saved.get_setting("sounds")
+    if isinstance(saved.get_setting("plan_ahead"), bool):
+        cfg.planner.mode = "auto" if saved.get_setting("plan_ahead") else "off"
+
     app = QApplication(sys.argv)
     app.setApplicationName("Freefall")
     app.setQuitOnLastWindowClosed(False)
+    app.setFont(theme.font(14))
     icon_path = _find_icon_path()
     app_icon = QIcon(str(icon_path)) if icon_path else QIcon()
     if not app_icon.isNull():
@@ -149,7 +165,7 @@ def main() -> int:
         tts.stop_speaking()
         cues.play("override")
         if controller_holder:
-            controller_holder[0].abort(f"Human override: {reason}")
+            controller_holder[0].pause(reason)
 
     def _on_kill(reason: str) -> None:
         tts.stop_speaking()
@@ -185,12 +201,12 @@ def main() -> int:
         on_reticle=signals.reticle_event.emit,
         on_highlight=signals.highlight_event.emit,
         on_annotation=signals.annotation_event.emit,
-        on_telemetry=signals.telemetry_event.emit,
         on_confirm_needed=signals.confirm_needed.emit,
         on_model_ready=signals.model_ready.emit,
         on_speak=tts.speak,
         on_mission=signals.mission_event.emit,
         on_spec_pill=signals.spec_pill_event.emit,
+        on_clear_marks=signals.clear_marks.emit,
     )
 
     controller = AgentController(
@@ -215,90 +231,153 @@ def main() -> int:
     )
     voice_holder.append(voice)
 
-    def _cycle_planner_mode() -> str:
-        order = ("auto", "always", "off")
-        cur = cfg.planner.mode
-        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
-        return controller.set_planner_mode(nxt)
+    memory = controller.memory
+    settings_holder: list[SettingsWindow] = []
+
+    def _submit(text: str) -> None:
+        tts.stop_speaking()
+        controller.submit_command(text)
+
+    def _set_listening(on: bool) -> None:
+        if (voice.mode == "hands_free") != on:
+            voice.toggle_mode()
+
+    def _set_speed(preset: str) -> None:
+        controller.set_speed_preset(preset)
+        memory.set_setting("speed", preset)
+
+    def _set_spoken(on: bool) -> None:
+        tts.set_enabled(on)
+        memory.set_setting("spoken_replies", on)
+
+    def _set_sounds(on: bool) -> None:
+        if cues.enabled != on:
+            cues.toggle()
+        memory.set_setting("sounds", on)
+
+    def _set_plan(on: bool) -> None:
+        controller.set_planner_mode("auto" if on else "off")
+        memory.set_setting("plan_ahead", on)
+
+    def _local_models() -> list[dict]:
+        return controller.llm_client.list_local_models_metadata()
+
+    def _open_settings() -> None:
+        if settings_holder and settings_holder[0].isVisible():
+            settings_holder[0].raise_()
+            settings_holder[0].activateWindow()
+            return
+        active = controller.llm_client.active_model
+        win = SettingsWindow(
+            speed=cfg.speed.preset,
+            spoken_replies=tts.enabled,
+            sounds=cues.enabled,
+            always_listen=voice.mode == "hands_free",
+            voice_available=cfg.voice.enabled,
+            plan_ahead=cfg.planner.mode != "off",
+            instructions=str(memory.get_setting("instructions", "") or ""),
+            on_speed=_set_speed,
+            on_spoken_replies=_set_spoken,
+            on_sounds=_set_sounds,
+            on_always_listen=_set_listening,
+            on_plan_ahead=_set_plan,
+            on_instructions=lambda text: memory.set_setting("instructions", text),
+            on_model=controller.switch_model,
+        )
+        if not app_icon.isNull():
+            win.setWindowIcon(app_icon)
+        win.set_models(_local_models(), active.id if active else "")
+        settings_holder[:] = [win]
+        win.show()
+        win.activateWindow()
+
+    menu = QMenu()
+    act_show = QAction("Open Freefall\tAlt+Space", menu)
+    act_stop = QAction("Stop the current task\tEsc twice", menu)
+    act_clear = QAction("Clear drawings", menu)
+    act_settings = QAction("Settings", menu)
+    act_quit = QAction("Quit Freefall", menu)
+    for act in (act_show, act_stop, act_clear, None, act_settings, act_quit):
+        menu.addAction(act) if act is not None else menu.addSeparator()
+    act_stop.triggered.connect(lambda: controller.abort("Stopped"))
+    act_clear.triggered.connect(overlay.clear_annotations)
+    act_settings.triggered.connect(_open_settings)
+    act_quit.triggered.connect(app.quit)
+
+    def _show_menu(at) -> None:
+        act_stop.setEnabled(controller.is_running)
+        menu.popup(at)
+
+    menu.aboutToShow.connect(lambda: act_stop.setEnabled(controller.is_running))
 
     hud = CommandHUD(
         cfg=cfg,
-        on_submit=lambda txt: (
-            tts.stop_speaking(),
-            signals.subtitle_event.emit("YOU", txt),
-            controller.submit_command(txt),
-        ),
-        on_stop=lambda: (tts.stop_speaking(), controller.abort("Stopped from HUD")),
+        on_submit=_submit,
+        on_stop=lambda: (tts.stop_speaking(), controller.abort("Stopped")),
         on_confirm=controller.resolve_confirmation,
-        on_model_select=controller.switch_model,
-        on_refresh_models=lambda: controller.refresh_models(signals.models_listed.emit),
-        on_speed_change=controller.set_speed_preset,
-        on_voice_mode_toggle=voice.toggle_mode,
-        on_tts_toggle=tts.toggle,
-        on_cues_toggle=cues.toggle,
-        on_planner_toggle=_cycle_planner_mode,
-        memory=controller.memory,
+        on_resume=controller.resume,
+        on_mic=lambda: _set_listening(voice.mode != "hands_free"),
+        on_menu=_show_menu,
+        memory=memory,
+        voice_available=cfg.voice.enabled,
     )
-    hud.set_local_models(controller.llm_client.list_local_models_metadata())
+    act_show.triggered.connect(hud.toggle_summon)
 
-    # Wire cross-thread signals into Qt main thread
-    signals.state_changed.connect(lambda st, det: (overlay.set_state(st), hud.set_state(st, det)))
-    signals.log_event.connect(
-        lambda kind, msg: (
-            hud.append_log(kind, msg),
-            cues.play("done") if kind == "done" else None,
-            overlay.set_subtitle("FREEFALL", msg, 3.0) if kind in ("say", "done", "ask", "warn") else None,
-        )
-    )
+    # The bar floats over other apps. If Freefall needs to click something beneath it, let that click through.
+    hud_hwnd = int(hud.winId())
+
+    def _clear_the_way(points: list[tuple[int, int]]) -> None:
+        l, t, r, b = get_window_rect(hud_hwnd)
+        if any(l <= x < r and t <= y < b for x, y in points):
+            pass_clicks_through(hud_hwnd, 0.6)
+
+    executor.set_pointer_guard(_clear_the_way)
+
+    def _on_state(state: str, detail: str) -> None:
+        overlay.set_state(state)
+        hud.set_state(state, detail)
+
+    def _on_log(kind: str, message: str) -> None:
+        print(f"[{kind}] {message}", flush=True)
+        if kind == "done":
+            cues.play("done")
+        elif kind in ("say", "ask"):
+            hud.show_transcript(message)
+        elif kind == "error" or (kind == "warn" and not controller.is_running):
+            hud.notice(message)
+
+    def _on_model_ready(info) -> None:
+        hud.model_ready()
+        if settings_holder and settings_holder[0].isVisible():
+            settings_holder[0].set_models(_local_models(), info.id)
+
+    def _on_listening(active: bool) -> None:
+        cues.set_mic_active(active)
+        hud.set_listening(active)
+
+    def _on_transcript(text: str, _ms: float) -> None:
+        hud.show_transcript(text)
+        _submit(text)
+
+    def _on_confirm(risk) -> None:
+        cues.play("confirm")
+        hud.show_confirm(risk)
+
+    # Every signal arrives on the Qt thread, whichever thread sent it
+    signals.state_changed.connect(_on_state)
+    signals.log_event.connect(_on_log)
     signals.reticle_event.connect(overlay.add_reticle)
-    signals.highlight_event.connect(
-        lambda l, t, r, b, lbl, col: overlay.add_highlight(l, t, r, b, lbl, col)
-    )
+    signals.highlight_event.connect(overlay.add_highlight)
     signals.annotation_event.connect(overlay.add_annotation)
-    signals.subtitle_event.connect(overlay.set_subtitle)
-    signals.telemetry_event.connect(hud.update_telemetry)
-    signals.confirm_needed.connect(lambda risk: (cues.play("confirm"), hud.show_confirm(risk)))
-    signals.model_ready.connect(
-        lambda info: (
-            hud.set_model_info(info),
-            hud.set_local_models(controller.llm_client.list_local_models_metadata(), info.id),
-        )
-    )
-    signals.models_listed.connect(
-        lambda mods, act: (
-            hud.set_model_list(mods, act),
-            hud.set_local_models(controller.llm_client.list_local_models_metadata(), act),
-        )
-    )
+    signals.clear_marks.connect(overlay.clear_annotations)
+    signals.confirm_needed.connect(_on_confirm)
+    signals.model_ready.connect(_on_model_ready)
     signals.mission_event.connect(hud.update_mission)
-    signals.spec_pill_event.connect(
-        lambda pid, lbl, st, ms: (
-            cues.play("spec") if st == "verified" else None,
-            hud.upsert_spec_pill(pid, lbl, st, ms),
-        )
-    )
-    signals.voice_spectrum.connect(
-        lambda lvl, bands, talking: (
-            hud.push_voice_spectrum(lvl, bands, talking),
-            overlay.set_voice_energy(lvl if talking else 0.0),
-        )
-    )
-    signals.voice_listening.connect(
-        lambda active: (
-            cues.set_mic_active(active),
-            overlay.set_state("listening" if active else ("acting" if controller.is_running else "idle")),
-            hud.set_state("listening", "Listening… speak naturally") if active else hud.finish_voice_preview(),
-        )
-    )
-    signals.voice_preview.connect(hud.show_voice_preview)
-    signals.voice_transcript.connect(
-        lambda txt, ms: (
-            hud.show_voice_transcript(txt, ms),
-            overlay.set_subtitle("YOU", txt, 3.2),
-            hud.append_log("system", f'Voice ({ms:.0f}ms): "{txt}"'),
-            controller.submit_command(txt),
-        )
-    )
+    signals.spec_pill_event.connect(lambda _pid, _label, st, _ms: cues.play("spec") if st == "verified" else None)
+    signals.voice_spectrum.connect(lambda _level, bands, talking: hud.push_levels(bands, talking))
+    signals.voice_listening.connect(_on_listening)
+    signals.voice_preview.connect(hud.show_transcript)
+    signals.voice_transcript.connect(_on_transcript)
     signals.toggle_hud.connect(hud.toggle_summon)
 
     # System tray icon + single-instance summon listener
@@ -306,18 +385,7 @@ def main() -> int:
     tray = None
     if QSystemTrayIcon.isSystemTrayAvailable() and not app_icon.isNull():
         tray = QSystemTrayIcon(app_icon, app)
-        tray.setToolTip("Freefall — Alt+Space HUD · Ctrl+Space Voice · Double-Esc Stop")
-        menu = QMenu()
-        act_show = QAction("Toggle HUD (Alt+Space)", menu)
-        act_show.triggered.connect(hud.toggle_summon)
-        act_stop = QAction("Emergency Stop", menu)
-        act_stop.triggered.connect(lambda: controller.abort("Stopped from tray"))
-        act_quit = QAction("Quit Freefall", menu)
-        act_quit.triggered.connect(app.quit)
-        menu.addAction(act_show)
-        menu.addAction(act_stop)
-        menu.addSeparator()
-        menu.addAction(act_quit)
+        tray.setToolTip("Freefall (Alt+Space)")
         tray.setContextMenu(menu)
         tray.activated.connect(
             lambda reason: hud.toggle_summon()
@@ -333,12 +401,6 @@ def main() -> int:
     monitor.start()
     controller.start()
     voice.start()
-    controller.refresh_models(signals.models_listed.emit)
-    hud.append_log(
-        "system",
-        f"Freefall ready · Capture={capturer.backend.upper()} · Alt+Space HUD · Ctrl+Space Voice · Double-Esc Stop",
-    )
-
     def _cleanup() -> None:
         tts.stop()
         if ipc_sock is not None:
