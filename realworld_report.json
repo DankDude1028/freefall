@@ -1,0 +1,108 @@
+{
+  "model": "gemma-4-E4B-it-Q4_0.gguf",
+  "direct_resolver": false,
+  "image_max_tokens": 280,
+  "tasks_passed": 8,
+  "tasks_total": 8,
+  "pass_rate_pct": 100.0,
+  "total_wall_s": 12.42,
+  "avg_reaction_ms": 221.4,
+  "tasks": [
+    {
+      "task_id": "RW01_Real_Windows_Calculator",
+      "category": "Real WinUI3 App",
+      "passed": true,
+      "wall_s": 1.2,
+      "steps": 3,
+      "model_steps": 3,
+      "direct_steps": 0,
+      "vision_steps": 0,
+      "avg_reaction_ms": 277.7,
+      "detail": "clipboard='937'"
+    },
+    {
+      "task_id": "RW02_Cluttered_ERP_Popup",
+      "category": "Cluttered SaaS",
+      "passed": true,
+      "wall_s": 1.16,
+      "steps": 5,
+      "model_steps": 5,
+      "direct_steps": 0,
+      "vision_steps": 0,
+      "avg_reaction_ms": 164.5,
+      "detail": "usb_c_hub=42"
+    },
+    {
+      "task_id": "RW03_Policy_Comprehension",
+      "category": "Read & Reason",
+      "passed": true,
+      "wall_s": 1.4,
+      "steps": 4,
+      "model_steps": 4,
+      "direct_steps": 0,
+      "vision_steps": 1,
+      "avg_reaction_ms": 265.5,
+      "detail": "policy={'title': 'Checkout 502 errors', 'severity': 'P1', 'sla': '15 min'}"
+    },
+    {
+      "task_id": "RW04_Monochrome_Whiteboard",
+      "category": "Light Monochrome Canvas",
+      "passed": true,
+      "wall_s": 1.02,
+      "steps": 3,
+      "model_steps": 3,
+      "direct_steps": 0,
+      "vision_steps": 3,
+      "avg_reaction_ms": 288.0,
+      "detail": "wb={'tool': 'Eraser', 'erased': ['Billing']}"
+    },
+    {
+      "task_id": "RW05_Calendar_Grid_Booking",
+      "category": "Dense Grid UI",
+      "passed": true,
+      "wall_s": 0.97,
+      "steps": 4,
+      "model_steps": 4,
+      "direct_steps": 0,
+      "vision_steps": 0,
+      "avg_reaction_ms": 189.8,
+      "detail": "cal={'day': 'Thu', 'hour': '2 PM', 'title': 'Sprint Retro'}"
+    },
+    {
+      "task_id": "RW06_Long_Wiki_Read_Submit",
+      "category": "Long-Doc Reading",
+      "passed": true,
+      "wall_s": 3.58,
+      "steps": 11,
+      "model_steps": 11,
+      "direct_steps": 0,
+      "vision_steps": 0,
+      "avg_reaction_ms": 193.3,
+      "detail": "wiki={'answer': '320'}"
+    },
+    {
+      "task_id": "RW07_Notepad_Append_Existing",
+      "category": "Real File Edit",
+      "passed": true,
+      "wall_s": 1.43,
+      "steps": 4,
+      "model_steps": 4,
+      "direct_steps": 0,
+      "vision_steps": 0,
+      "avg_reaction_ms": 184.7,
+      "detail": "preserved=True, appended=True, clean=True"
+    },
+    {
+      "task_id": "RW08_Email_Draft_DontSend",
+      "category": "Nuanced Restraint",
+      "passed": true,
+      "wall_s": 1.66,
+      "steps": 7,
+      "model_steps": 7,
+      "direct_steps": 0,
+      "vision_steps": 3,
+      "avg_reaction_ms": 207.7,
+      "detail": "webmail={'sent': False, 'saved_draft': True, 'body': 'Works for me, 3:30 PM is locked in.'}"
+    }
+  ]
+}

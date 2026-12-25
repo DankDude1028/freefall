@@ -1,0 +1,460 @@
+"""Async OpenAI-compatible streaming client for LM Studio, llama-server, and Ollama."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import time
+from typing import Any, AsyncIterator
+
+import httpx
+
+from freefall.config import LLMConfig
+from freefall.llm.launcher import ManagedBackend
+from freefall.llm.parser import IncrementalActionParser
+
+VISION_MODEL_HINTS = (
+    "vl",
+    "vision",
+    "fara",
+    "tars",
+    "gemma4",
+    "gemma-4",
+    "qwen3.5",
+    "qwen35",
+    "molmo",
+    "pixtral",
+    "llava",
+    "minicpm-v",
+    "internvl",
+    "sensenova",
+    "omni",
+)
+
+# Hints for models that comfortably fit in 12 GB VRAM for fast real-time execution
+FAST_MODEL_PREFERENCES = (
+    "qwen3.5-4b",
+    "gemma-4-e4b",
+    "qwen3-vl-4b",
+    "qwen3vl-4b",
+    "fara-7b",
+    "qwen3-vl-8b",
+    "qwen3vl-8b",
+    "ui-tars",
+    "gemma4",
+    "bonsai",
+    "4b",
+    "7b",
+    "8b",
+    "9b",
+)
+
+OVERSIZED_HINTS = (
+    "35b",
+    "70b",
+    "72b",
+    "120b",
+    "235b",
+    "qwen4",
+    "iq4_xs",
+    "iq2_xs",
+)
+
+
+@dataclass(slots=True)
+class ModelInfo:
+    id: str
+    vision_capable: bool
+    server_url: str
+    loaded: bool = False
+
+
+@dataclass(slots=True)
+class StreamMetrics:
+    ttft_ms: float = 0.0
+    ttfa_ms: float = 0.0
+    total_ms: float = 0.0
+    chunk_count: int = 0
+    action_count: int = 0
+    vision_used: bool = False
+
+
+class LocalLLMClient:
+    """Persistent async HTTP client with LM Studio /api/v0 smart discovery and SSE action streaming."""
+
+    def __init__(self, cfg: LLMConfig) -> None:
+        self._cfg = cfg
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(cfg.timeout_seconds, connect=4.0),
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+        )
+        self._active_model: ModelInfo | None = None
+        self._supports_extra_kwargs: bool = True
+        self._vision_rejected_by_server: bool = False
+        self._v0_meta: dict[str, dict[str, Any]] = {}
+        self._managed_backend = ManagedBackend(port=8080, ctx_size=cfg.llama_ctx_size)
+
+    @property
+    def active_model(self) -> ModelInfo | None:
+        return self._active_model
+
+    @property
+    def vision_available(self) -> bool:
+        if self._vision_rejected_by_server:
+            return False
+        if self._cfg.vision_enabled is True:
+            return True
+        if self._cfg.vision_enabled is False:
+            return False
+        return bool(self._active_model and self._active_model.vision_capable)
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._cfg.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    async def _fetch_lmstudio_v0_models(self) -> list[dict[str, Any]]:
+        """Query LM Studio's richer /api/v0/models endpoint (exposes loaded state, type=vlm/llm, publisher)."""
+        base = self._cfg.base_url.rstrip("/")
+        if base.endswith("/v1"):
+            v0_url = base[:-3] + "/api/v0/models"
+        else:
+            v0_url = base + "/api/v0/models"
+        try:
+            resp = await self._client.get(v0_url, headers=self._headers(), timeout=2.0)
+            if resp.status_code == 200:
+                items = resp.json().get("data", [])
+                self._v0_meta = {item["id"]: item for item in items if "id" in item}
+                return items
+        except Exception:
+            pass
+        return []
+
+    async def list_models(self) -> list[str]:
+        v0 = await self._fetch_lmstudio_v0_models()
+        if v0:
+            non_embed = [m["id"] for m in v0 if m.get("type") != "embeddings"]
+            if non_embed:
+                return non_embed
+
+        url = self._cfg.base_url.rstrip("/") + "/models"
+        resp = await self._client.get(url, headers=self._headers())
+        resp.raise_for_status()
+        data = resp.json()
+        models = [
+            item["id"]
+            for item in data.get("data", [])
+            if "id" in item and "embed" not in item["id"].lower()
+        ]
+        return models
+
+    def _detect_vision_capability(self, model_id: str) -> bool:
+        if self._cfg.vision_enabled is True:
+            return True
+        if self._cfg.vision_enabled is False:
+            return False
+        meta = self._v0_meta.get(model_id)
+        if meta:
+            if meta.get("type") == "vlm":
+                return True
+            caps = [str(c).lower() for c in meta.get("capabilities", [])]
+            if any("vision" in c or "image" in c for c in caps):
+                return True
+            if meta.get("type") == "llm":
+                # Check if user placed an mmproj alongside it on disk
+                return self._has_mmproj_on_disk(model_id)
+
+        low = model_id.lower()
+        if any(hint in low for hint in VISION_MODEL_HINTS):
+            return True
+        return self._has_mmproj_on_disk(model_id)
+
+    @staticmethod
+    def _has_mmproj_on_disk(model_id: str) -> bool:
+        lm_dir = Path.home() / ".lmstudio" / "models"
+        if not lm_dir.exists():
+            return False
+        slug = model_id.lower().split("/")[-1].split(":")[0]
+        if len(slug) < 5:
+            return False
+        for path in lm_dir.rglob("*mmproj*.gguf"):
+            if slug[:10] in str(path).lower():
+                return True
+        return False
+
+    def _score_candidate(self, model_id: str) -> tuple[int, str]:
+        """Rank models so loaded, vision-capable, VRAM-friendly models beat huge unloaded ones."""
+        meta = self._v0_meta.get(model_id, {})
+        score = 0
+        if meta.get("state") == "loaded":
+            score += 1000
+        if meta.get("type") == "vlm":
+            score += 250
+
+        hay = f"{model_id} {meta.get('publisher', '')} {meta.get('arch', '')}".lower()
+        for rank, hint in enumerate(FAST_MODEL_PREFERENCES):
+            if hint in hay:
+                score += 180 - rank * 10
+                break
+        if any(big in hay for big in OVERSIZED_HINTS):
+            score -= 300
+        return (score, model_id)
+
+    async def ensure_ready(self) -> ModelInfo:
+        """Connect to running backend (llama-server / LM Studio / Strata / Ollama) or auto-start headless CUDA 12 llama-server."""
+        backend_urls = {
+            "llama": "http://127.0.0.1:8080/v1",
+            "lmstudio": "http://127.0.0.1:1234/v1",
+            "strata": "http://127.0.0.1:8095/v1",
+            "ollama": "http://127.0.0.1:11434/v1",
+        }
+        if self._cfg.backend in backend_urls:
+            self._cfg.base_url = backend_urls[self._cfg.backend]
+
+        models: list[str] = []
+        try:
+            models = await self.list_models()
+        except Exception:
+            # First check any already-running local servers when in "auto" mode
+            if self._cfg.backend == "auto":
+                for url in (
+                    "http://127.0.0.1:8080/v1",
+                    "http://127.0.0.1:1234/v1",
+                    "http://127.0.0.1:8095/v1",
+                    "http://127.0.0.1:11434/v1",
+                ):
+                    try:
+                        resp = await self._client.get(f"{url}/models", timeout=1.2)
+                        if resp.status_code == 200:
+                            found = [
+                                m["id"]
+                                for m in resp.json().get("data", [])
+                                if "id" in m and "embed" not in m["id"].lower()
+                            ]
+                            if found:
+                                self._cfg.base_url = url
+                                models = found
+                                break
+                    except Exception:
+                        continue
+
+            # Auto-start preferred backend if none responded
+            if not models and self._cfg.auto_start_backend:
+                if self._cfg.backend in ("llama", "auto"):
+                    hint = "" if self._cfg.model == "auto" else self._cfg.model
+                    ok, _ = await asyncio.to_thread(self._managed_backend.start_llama_server, hint, image_max_tokens=self._cfg.image_max_tokens)
+                    if ok:
+                        self._cfg.base_url = self._managed_backend.base_url
+                        models = await self.list_models()
+                elif self._cfg.backend == "lmstudio":
+                    await self._try_start_lmstudio()
+                    for _ in range(12):
+                        await asyncio.sleep(0.5)
+                        try:
+                            models = await self.list_models()
+                            break
+                        except Exception:
+                            continue
+
+            # Last-resort fallback probe across remaining ports
+            if not models:
+                for fallback in (
+                    "http://127.0.0.1:8080/v1",
+                    "http://127.0.0.1:1234/v1",
+                    "http://127.0.0.1:8095/v1",
+                    "http://127.0.0.1:11434/v1",
+                ):
+                    if fallback == self._cfg.base_url.rstrip("/"):
+                        continue
+                    try:
+                        resp = await self._client.get(f"{fallback}/models", timeout=1.2)
+                        if resp.status_code == 200:
+                            found = [
+                                m["id"]
+                                for m in resp.json().get("data", [])
+                                if "id" in m and "embed" not in m["id"].lower()
+                            ]
+                            if found:
+                                self._cfg.base_url = fallback
+                                models = found
+                                break
+                    except Exception:
+                        continue
+
+        if not models:
+            raise RuntimeError(
+                f"No local LLM server responded ({self._cfg.backend} @ {self._cfg.base_url}). "
+                "Run with --backend llama, start LM Studio, or start Strata."
+            )
+
+        if self._cfg.model and self._cfg.model.lower() != "auto":
+            want = self._cfg.model.lower()
+            chosen = next((m for m in models if want in m.lower()), self._cfg.model)
+        else:
+            ranked = sorted(models, key=self._score_candidate, reverse=True)
+            chosen = ranked[0]
+
+        meta = self._v0_meta.get(chosen, {})
+        self._active_model = ModelInfo(
+            id=chosen,
+            vision_capable=self._detect_vision_capability(chosen),
+            server_url=self._cfg.base_url,
+            loaded=(meta.get("state") == "loaded" or self._managed_backend.is_running),
+        )
+        return self._active_model
+
+    async def _try_start_lmstudio(self) -> None:
+        lms = shutil.which("lms")
+        if not lms:
+            candidate = Path.home() / ".lmstudio" / "bin" / "lms.exe"
+            if candidate.exists():
+                lms = str(candidate)
+        if not lms:
+            return
+        try:
+            subprocess.Popen(
+                [lms, "server", "start"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+
+    def set_model(self, model_id: str) -> ModelInfo:
+        self._cfg.model = model_id
+        self._vision_rejected_by_server = False
+        meta = self._v0_meta.get(model_id, {})
+        self._active_model = ModelInfo(
+            id=model_id,
+            vision_capable=self._detect_vision_capability(model_id),
+            server_url=self._cfg.base_url,
+            loaded=(meta.get("state") == "loaded"),
+        )
+        return self._active_model
+
+    async def stream_actions(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_data_uri: str | None = None,
+        metrics: StreamMetrics | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream chat completion tokens and yield parsed action dicts the instant each JSON closes."""
+        if self._active_model is None:
+            await self.ensure_ready()
+        assert self._active_model is not None
+
+        use_image = bool(image_data_uri and self.vision_available)
+        if metrics is not None:
+            metrics.vision_used = use_image
+
+        user_content: Any
+        if use_image and image_data_uri:
+            user_content = [
+                {"type": "text", "text": user_prompt},
+                {"type": "image_url", "image_url": {"url": image_data_uri, "detail": "low"}},
+            ]
+        else:
+            user_content = user_prompt
+
+        payload: dict[str, Any] = {
+            "model": self._active_model.id,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": self._cfg.temperature,
+            "max_tokens": self._cfg.max_tokens,
+            "stream": True,
+        }
+        if self._cfg.disable_thinking and self._supports_extra_kwargs:
+            payload["reasoning_effort"] = "none"
+
+        url = self._cfg.base_url.rstrip("/") + "/chat/completions"
+        t0 = time.perf_counter()
+        parser = IncrementalActionParser()
+
+        async def _attempt(body: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+            async with self._client.stream("POST", url, headers=self._headers(), json=body) as resp:
+                if resp.status_code == 400:
+                    err_text = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise _BadRequestError(err_text)
+                resp.raise_for_status()
+
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices")
+                    if not choices:
+                        continue
+                    delta_obj = choices[0].get("delta") or {}
+                    text_delta = delta_obj.get("content") or ""
+                    if not text_delta:
+                        continue
+
+                    now_ms = (time.perf_counter() - t0) * 1000.0
+                    if metrics is not None:
+                        if metrics.ttft_ms == 0.0:
+                            metrics.ttft_ms = now_ms
+                        metrics.chunk_count += 1
+
+                    for action in parser.feed(text_delta):
+                        if metrics is not None:
+                            if metrics.ttfa_ms == 0.0:
+                                metrics.ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                            metrics.action_count += 1
+                        yield action
+
+                for action in parser.finish():
+                    if metrics is not None:
+                        if metrics.ttfa_ms == 0.0:
+                            metrics.ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                        metrics.action_count += 1
+                    yield action
+
+        try:
+            async for act in _attempt(payload):
+                yield act
+        except _BadRequestError as exc:
+            err_low = str(exc).lower()
+            retry_body = dict(payload)
+            if "reasoning_effort" in err_low or "chat_template_kwargs" in err_low or "thinking" in err_low or "unknown" in err_low:
+                self._supports_extra_kwargs = False
+                retry_body.pop("reasoning_effort", None)
+            elif use_image and any(k in err_low for k in ("image", "vision", "mmproj", "multimodal", "content")):
+                self._vision_rejected_by_server = True
+                retry_body["messages"] = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ]
+                if metrics is not None:
+                    metrics.vision_used = False
+            else:
+                self._supports_extra_kwargs = False
+                retry_body.pop("reasoning_effort", None)
+            async for act in _attempt(retry_body):
+                yield act
+        finally:
+            if metrics is not None:
+                metrics.total_ms = (time.perf_counter() - t0) * 1000.0
+
+    async def close(self) -> None:
+        await self._client.aclose()
+        self._managed_backend.stop()
+
+
+class _BadRequestError(Exception):
+    pass

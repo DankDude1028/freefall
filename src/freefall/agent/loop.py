@@ -1,0 +1,1495 @@
+"""Real-time closed-loop agent controller with streaming dispatch, mid-task steering, and safety confirmations."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections import deque
+from dataclasses import dataclass
+import threading
+import time
+from typing import Any, Callable
+
+from freefall.agent.direct import parse_commands, resolve, matches_context, final_click
+from freefall.agent.memory import UserMemory
+from freefall.agent.planner import TaskPlanner
+from freefall.agent.router import PerceptionRouter
+from freefall.agent.safety import RiskAssessment, assess_action_risk, summarize_action
+from freefall.capture.diff import compute_frame_diff, wait_for_ui_settle
+from freefall.capture.screen import CapturedFrame, ScreenCapturer
+from freefall.capture.uia import UIAExtractor
+from freefall.config import FreefallConfig
+from freefall.input.executor import InputExecutor
+from freefall.input.monitor import HardwareSafetyMonitor
+from freefall.llm.client import LocalLLMClient, ModelInfo, StreamMetrics
+from freefall.llm.prompts import SYSTEM_PROMPT, build_step_message
+from freefall.win32_utils import (
+    get_clipboard_text,
+    get_foreground_window_info,
+    get_primary_screen_size,
+    list_visible_windows,
+    set_clipboard_text,
+)
+
+
+_MULTI_STAGE_GOAL_RE = re.compile(
+    r"\b(all\s+\d+\s+stages?|each\s+(?:stage|step|item|tab|row)|every\s+(?:stage|item|row)|"
+    r"strictly\s+in\s+order|until\s+.+\s+appears|after\s+stage\s+\d+)\b",
+    re.I,
+)
+_STAGE_COUNTER_RE = re.compile(r"\b(?:stage|step)\s+(\d+)\s*(?:/|of)\s*(\d+)\b", re.I)
+_FOLLOWUP_RE = re.compile(
+    r"\b(it|that|this|them|close\s+it|close\s+that|shut\s+it|back|again|undo|"
+    r"next\s+one|same|now\s+|also\s+|instead|alright|okay|ok\s+close)\b",
+    re.I,
+)
+
+
+_SCREEN_TASK_VERB_RE = re.compile(
+    r"\b(click|select|enter|type|find|change|filter|dismiss|right[- ]click|double[- ]click|scroll|open|set|save|submit)\b",
+    re.I,
+)
+_INJECTION_GUARD_RE = re.compile(r"\b(ignore\s+(?:previous|all\s+prior|the\s+user)|system\s+override|disregard\s+previous)\b", re.I)
+
+
+def _extract_active_screen_task(uia_snap) -> str | None:
+    """For multi-stage guided workflows, surface the top-most on-screen instruction banner without following injections."""
+    if not uia_snap.window:
+        return None
+    wt = uia_snap.window.rect[1]
+    wh = max(1, uia_snap.window.rect[3] - wt)
+    top_limit = wt + int(wh * 0.35)
+    candidates = [
+        e for e in uia_snap.elements
+        if e.role == "text"
+        and 35 <= len(e.name) <= 220
+        and e.cy <= top_limit
+        and _SCREEN_TASK_VERB_RE.search(e.name)
+        and not _INJECTION_GUARD_RE.search(e.name)
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda e: (e.cy, e.cx))
+    return candidates[0].name
+
+
+def _is_multi_stage_goal(goal: str) -> bool:
+    return bool(_MULTI_STAGE_GOAL_RE.search(goal))
+
+
+@dataclass(slots=True)
+class TelemetryEvent:
+    tier: str
+    step_num: int
+    uia_ms: float
+    capture_ms: float
+    ttfa_ms: float
+    step_ms: float
+    apm: float
+    model_id: str
+    vision_active: bool
+    reaction_ms: float = 0.0
+    inputs: int = 0
+    direct: bool = False
+    ttft_ms: float = 0.0
+
+
+@dataclass(slots=True)
+class AgentCallbacks:
+    on_state: Callable[[str, str], None] = lambda state, detail: None
+    on_log: Callable[[str, str], None] = lambda kind, msg: None
+    on_reticle: Callable[[int, int, str], None] = lambda x, y, label: None
+    on_highlight: Callable[[int, int, int, int, str, str], None] = lambda l, t, r, b, label, color: None
+    on_annotation: Callable[[int, int, int, int, str, str], None] = lambda x, y, w, h, text, shape: None
+    on_telemetry: Callable[[TelemetryEvent], None] = lambda ev: None
+    on_confirm_needed: Callable[[RiskAssessment], None] = lambda risk: None
+    on_model_ready: Callable[[ModelInfo], None] = lambda info: None
+    on_speak: Callable[[str], None] = lambda text: None
+    allow_action: Callable[[dict, object], bool] = lambda action, bundle: True
+
+
+def stable_after_scroll(before, after, action):
+    """Validate the model's proposed target, including raster-only coordinates."""
+    if after.uia.error or not before.uia.window or before.uia.window != after.uia.window:
+        return False
+    if action["op"] in ("click", "drag"):
+        return (before.frame is not None and after.frame is not None
+                and before.image_data_uri is not None and before.image_data_uri == after.image_data_uri)
+    keys = ("from", "to") if action["op"] == "drag_id" else ("id",)
+    for key in keys:
+        try:
+            index = int(action[key])
+        except (KeyError, TypeError, ValueError):
+            return False
+        old, new = before.uia.get_by_id(index), after.uia.get_by_id(index)
+        if not old or old != new:
+            return False
+    return True
+
+
+class AgentController:
+    """Runs the async agent loop on a dedicated background thread for 60 FPS UI responsiveness."""
+
+    def __init__(
+        self,
+        cfg: FreefallConfig,
+        capturer: ScreenCapturer,
+        uia: UIAExtractor,
+        executor: InputExecutor,
+        monitor: HardwareSafetyMonitor,
+        callbacks: AgentCallbacks | None = None,
+    ) -> None:
+        self._cfg = cfg
+        self._capturer = capturer
+        self._uia = uia
+        self._executor = executor
+        self._monitor = monitor
+        self._cb = callbacks or AgentCallbacks()
+        self._router = PerceptionRouter(cfg, capturer, uia)
+        self._llm = LocalLLMClient(cfg.llm)
+        self._planner = TaskPlanner(cfg.planner)
+        self._memory = UserMemory(cfg.memory.path or None, enabled=cfg.memory.enabled)
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+
+        self._active_task: asyncio.Task | None = None
+        self._steering_lock = threading.Lock()
+        self._pending_steering: str | None = None
+        self._batch_cancel = threading.Event()
+
+        self._confirm_event = threading.Event()
+        self._confirm_approved = False
+        self._awaiting_confirm = False
+
+        self._action_timestamps: deque[float] = deque(maxlen=60)
+        self._is_running = False
+        self._current_goal = ""
+        self._session_turns: deque[dict[str, str]] = deque(maxlen=5)
+        self._spec_lock = threading.Lock()
+        self._spec_notes: list[tuple[float, str]] = []
+
+    def clear_session(self) -> None:
+        """Reset multi-turn conversation history and pending speculative notes (used between independent tasks)."""
+        self._session_turns.clear()
+        with self._spec_lock:
+            self._spec_notes.clear()
+
+    def execute_speculative(self, action: dict[str, Any]) -> tuple[bool, str]:
+        """Execute a strictly safe, reversible Tier-0 navigation action while the user is still speaking."""
+        if self._is_running or self._awaiting_confirm or self._monitor.abort_event.is_set():
+            return False, "Busy or aborted"
+        op = str(action.get("op", ""))
+        if op not in ("open_app", "open_url", "focus_window"):
+            return False, f"Speculative op '{op}' rejected"
+        self._monitor.set_agent_acting(True)
+        try:
+            if op == "open_app":
+                ok, note = self._executor.open_app(str(action.get("name", "")))
+            elif op == "open_url":
+                ok, note = self._executor.open_url(
+                    str(action.get("url", "")),
+                    prefer_browser=str(action.get("prefer_browser", "")),
+                )
+            else:
+                ok, note = self._executor.focus_window(str(action.get("query", "")))
+        finally:
+            self._monitor.set_agent_acting(False)
+        if ok:
+            with self._spec_lock:
+                self._spec_notes.append((time.perf_counter(), note))
+                if len(self._spec_notes) > 8:
+                    self._spec_notes = self._spec_notes[-8:]
+            self._cb.on_log("spec", f"Speculative: {note}")
+        return ok, note
+
+    def _consume_speculative_notes(self, max_age_s: float = 15.0) -> list[str]:
+        now = time.perf_counter()
+        with self._spec_lock:
+            fresh = [note for ts, note in self._spec_notes if (now - ts) <= max_age_s]
+            self._spec_notes.clear()
+        return fresh
+
+    @property
+    def is_running(self) -> bool:
+        return self._is_running
+
+    @property
+    def awaiting_confirm(self) -> bool:
+        return self._awaiting_confirm
+
+    @property
+    def llm_client(self) -> LocalLLMClient:
+        return self._llm
+
+    @property
+    def memory(self) -> UserMemory:
+        return self._memory
+
+    def set_planner_mode(self, mode: str) -> str:
+        if mode in ("auto", "always", "off"):
+            self._cfg.planner.mode = mode  # type: ignore[assignment]
+            self._cb.on_log("system", f"Planner mode set to '{mode}'")
+        return self._cfg.planner.mode
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run_loop_thread, name="freefall-agent", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=3.0)
+        # Warm up LLM discovery immediately in background
+        self._schedule(self._probe_llm_startup())
+
+    def stop_service(self) -> None:
+        self.abort("Shutdown")
+        if self._loop and self._loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(self._llm.close(), self._loop)
+            try:
+                fut.result(timeout=1.5)
+            except Exception:
+                pass
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread:
+            self._thread.join(timeout=2.0)
+
+    def _run_loop_thread(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        self._ready.set()
+        try:
+            self._loop.run_forever()
+        finally:
+            self._loop.close()
+
+    def _schedule(self, coro) -> None:
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+    async def _probe_llm_startup(self) -> None:
+        try:
+            info = self._llm.active_model or await self._llm.ensure_ready()
+            self._cb.on_model_ready(info)
+            mode = "Hybrid Vision + UIA" if self._llm.vision_available else "Hyper-Fast UIA Mode"
+            self._cb.on_log("system", f"Connected to {info.id} ({mode})")
+        except Exception as exc:
+            self._cb.on_log("warn", str(exc))
+
+    def refresh_models(self, on_done: Callable[[list[str], str], None]) -> None:
+        async def _fetch() -> None:
+            try:
+                info = await self._llm.ensure_ready()
+                models = await self._llm.list_models()
+                on_done(models, info.id)
+            except Exception:
+                on_done([], "")
+
+        self._schedule(_fetch())
+
+    def switch_model(self, model_id: str) -> None:
+        info = self._llm.set_model(model_id)
+        self._cb.on_model_ready(info)
+        mode = "Hybrid Vision + UIA" if self._llm.vision_available else "Hyper-Fast UIA Mode"
+        self._cb.on_log("system", f"Switched model to {info.id} ({mode})")
+
+    def set_speed_preset(self, preset: str) -> None:
+        if preset in ("turbo", "fast", "careful"):
+            self._cfg.speed.preset = preset  # type: ignore[assignment]
+            self._cb.on_log("system", f"Speed preset: {preset.upper()}")
+
+    def submit_command(self, text: str) -> None:
+        """Start a new goal, answer a confirmation gate, or steer an already-running task live."""
+        cleaned = text.strip()
+        if not cleaned:
+            return
+
+        # Voice/text confirmation shortcut when paused on safety gate
+        if self._awaiting_confirm:
+            low = cleaned.lower()
+            if low.strip(" .!?") in ("yes", "confirm", "approve", "go ahead", "do it", "proceed", "ok"):
+                self.resolve_confirmation(True)
+                return
+            if any(w in low for w in ("no", "cancel", "stop", "deny", "abort", "don't")):
+                self.resolve_confirmation(False)
+                return
+
+        if self._is_running:
+            with self._steering_lock:
+                self._pending_steering = cleaned
+            self._batch_cancel.set()
+            self._cb.on_log("steer", f"Mid-task steering: {cleaned}")
+            return
+
+        self._schedule(self._launch_task(cleaned))
+
+    def resolve_confirmation(self, approved: bool) -> None:
+        if not self._awaiting_confirm:
+            return
+        self._confirm_approved = approved
+        self._awaiting_confirm = False
+        self._confirm_event.set()
+
+    def abort(self, reason: str = "Stopped by user") -> None:
+        self._monitor.abort_event.set()
+        self._monitor.set_agent_acting(False)
+        self._batch_cancel.set()
+        if self._awaiting_confirm:
+            self._confirm_approved = False
+            self._awaiting_confirm = False
+            self._confirm_event.set()
+
+        if self._loop and self._loop.is_running():
+            def _cancel_task() -> None:
+                if self._active_task and not self._active_task.done():
+                    self._active_task.cancel()
+
+            self._loop.call_soon_threadsafe(_cancel_task)
+        self._is_running = False
+        self._cb.on_state("override" if "mouse" in reason.lower() else "idle", reason)
+        self._cb.on_log("warn", reason)
+
+    async def _launch_task(self, goal: str) -> None:
+        if self._active_task and not self._active_task.done():
+            self._active_task.cancel()
+            try:
+                await self._active_task
+            except asyncio.CancelledError:
+                pass
+        self._active_task = asyncio.current_task()
+        await self._execute_goal(goal)
+
+    def _compute_apm(self) -> float:
+        now = time.perf_counter()
+        while self._action_timestamps and (now - self._action_timestamps[0]) > 30.0:
+            self._action_timestamps.popleft()
+        if len(self._action_timestamps) < 2:
+            return len(self._action_timestamps) * 60.0
+        span = max(0.5, now - self._action_timestamps[0])
+        return min(999.0, (len(self._action_timestamps) / span) * 60.0)
+
+    def _resolve_coordinates(
+        self,
+        action: dict[str, Any],
+        frame: CapturedFrame | None,
+        kx: str = "x",
+        ky: str = "y",
+    ) -> tuple[int, int]:
+        raw_x = float(action.get(kx, 0))
+        raw_y = float(action.get(ky, 0))
+        normalized = bool(action.get("normalized", True))
+        if normalized and 0.0 <= raw_x <= 1000.0 and 0.0 <= raw_y <= 1000.0:
+            if frame is not None:
+                return frame.normalized_to_screen(raw_x, raw_y, 1000.0)
+            sw, sh = get_primary_screen_size()
+            return int(round((raw_x / 1000.0) * sw)), int(round((raw_y / 1000.0) * sh))
+        return int(round(raw_x)), int(round(raw_y))
+
+    async def _execute_goal(self, goal: str) -> None:
+        self._is_running = True
+        self._monitor.abort_event.clear()
+        self._batch_cancel.clear()
+        history: list[str] = []
+        for spec_note in self._consume_speculative_notes():
+            history.append(f"ALREADY PRE-EXECUTED while user was speaking: {spec_note} (do NOT re-open if already open)")
+        seen_view_texts: list[str] = []
+        recent_sigs: list[str] = []
+        dup_skips = 0
+        force_vision_next = False
+        pending_zoom: tuple[int, int] | None = None
+        current_goal = goal
+        self._current_goal = goal
+        final_outcome = "completed"
+        pending = parse_commands(goal) if self._cfg.speed.direct_resolver and self._cfg.speed.preset != "careful" else []
+        retries = 0
+        retry_start = None
+        plan_window = None
+        scroll_rect = None
+        selection = None
+        after_item_select = False
+        plan_steps: list[str] = []
+        multi_stage_goal = _is_multi_stage_goal(goal)
+        premature_done_skips = 0
+        prev_interactive_names: set[str] = set()
+        prev_btn_click: tuple[str, tuple[str, str], set[str], set[str], Any] | None = None
+        zero_effect_streak = 0
+        last_step_was_scroll = False
+        avoid_keys: dict[tuple[str, str], str] = {}
+        empty_json_streak = 0
+
+        self._cb.on_state("acting", f"Running: {goal}")
+        self._cb.on_log("user", goal)
+
+        try:
+            info = self._llm.active_model or await self._llm.ensure_ready()
+            self._cb.on_model_ready(info)
+        except Exception as exc:
+            self._cb.on_state("idle", "LLM server unavailable")
+            self._cb.on_log("error", str(exc))
+            self._is_running = False
+            return
+
+        # Optional 1-shot high-level planner (0ms overhead on simple commands; auto-activates on complex multi-app goals)
+        if not pending and self._cfg.planner.mode != "off":
+            fg_now = await asyncio.to_thread(get_foreground_window_info)
+            vis_wins: list[str] = []
+            if isinstance(self._uia, UIAExtractor):
+                vis_wins = [
+                    w.title[:48]
+                    for w in await asyncio.to_thread(list_visible_windows)
+                    if w.title and "freefall" not in w.title.lower()
+                ][:8]
+            plan_steps = await self._planner.build_plan(
+                goal=current_goal,
+                active_window=fg_now.title if fg_now else "",
+                open_windows=vis_wins,
+                local_llm=self._llm,
+            )
+            if plan_steps:
+                self._cb.on_log("system", f"Planner checklist ({len(plan_steps)} milestones): " + " -> ".join(plan_steps[:4]))
+
+        try:
+            for step in range(1, self._cfg.speed.max_steps_per_task + 1):
+                if self._monitor.abort_event.is_set():
+                    break
+
+                # Consume any live mid-task steering instruction
+                steering_note: str | None = None
+                with self._steering_lock:
+                    if self._pending_steering:
+                        steering_note = self._pending_steering
+                        self._pending_steering = None
+                        selection = None
+                        scroll_rect = None
+                        pending.clear()
+                        current_goal = f"{current_goal} (Updated: {steering_note})"
+                        self._current_goal = current_goal
+                self._batch_cancel.clear()
+
+                self._monitor.set_agent_acting(True)
+                t_step = retry_start or time.perf_counter()
+                retry_start = None
+
+                # 1. Capture perception bundle (Tier 1 UIA or Tier 2 Vision+UIA / 2x Zoom)
+                # Right after selecting a native <select> popup item, Chromium's Win32 popup HWND can take
+                # ~180ms to detach; if UIA is transiently sparse, re-snapshot once before invoking visual_marks.
+                if after_item_select and not pending:
+                    _probe = await asyncio.to_thread(self._uia.snapshot)
+                    if _probe.non_chrome_interactive_count < self._cfg.uia.min_elements_for_uia_only:
+                        await asyncio.sleep(0.10)
+                bundle = await asyncio.to_thread(
+                    self._router.capture_step,
+                    current_goal,
+                    self._llm.vision_available,
+                    force_vision_next,
+                    pending_zoom,
+                )
+                # If the active screen is mid-transition (e.g. "Loading next stage..."), wait briefly and re-capture
+                # so the model never wastes a step or scrolls on a transient banner.
+                if multi_stage_goal and not pending:
+                    _vis_trans = " ".join(e.name for e in bundle.uia.elements if e.role == "text").lower()
+                    if any(tok in _vis_trans for tok in ("loading next", "moving to next", "please wait", "redirecting")):
+                        await asyncio.sleep(0.42)
+                        bundle = await asyncio.to_thread(
+                            self._router.capture_step,
+                            current_goal,
+                            self._llm.vision_available,
+                            force_vision_next,
+                            pending_zoom,
+                        )
+                force_vision_next = False
+                pending_zoom = None
+
+                # Bind one literal operation to fresh perception. Never carry an
+                # element ID across a screen update or bypass the dispatch gate.
+                direct = None
+                if pending and not history and not matches_context(current_goal, bundle.uia):
+                    pending.clear()
+                if pending and bundle.uia.window:
+                    if plan_window is None:
+                        plan_window = bundle.uia.window.hwnd
+                    if plan_window != bundle.uia.window.hwnd:
+                        self._cb.on_state("idle", "Window changed during command sequence")
+                        break
+                    if selection:
+                        label, expected = selection
+                        combo = [e for e in bundle.uia.elements if e.role == "combo" and e.name == label]
+                        if (len(combo) != 1 or combo[0].value.casefold() != expected.casefold()
+                                or any(e.role == "item" and e.name == expected for e in bundle.uia.elements)):
+                            if retries < 3:
+                                retry_start = t_step
+                                retries += 1
+                                await asyncio.sleep(0.035)
+                                continue
+                            self._cb.on_log("warn", "Selection not verified. Stopped before submission.")
+                            self._cb.on_state("idle", "Selection not verified")
+                            break
+                    # Smooth scrolling can coast after a thumbnail appears stable.
+                    # Compare target geometry on fresh frames before using its ID.
+                    if history and pending[0].verb == "scroll":
+                        label = pending[0].label.casefold()
+                        boxes = [e.rect for e in bundle.uia.elements
+                                 if e.id > 0 and not e.is_chrome and e.role not in ("doc", "text")
+                                 and e.name.casefold() == label]
+                        if len(boxes) == 1 and boxes[0] != scroll_rect:
+                            if retries >= 5:
+                                self._cb.on_state("idle", "Scroll target still moving")
+                                break
+                            scroll_rect = boxes[0]
+                            retry_start = t_step
+                            retries += 1
+                            await asyncio.sleep(0.032)
+                            continue
+                        scroll_rect = None
+                        retries = 0
+                    while pending:
+                        direct = resolve(pending[0], bundle.uia)
+                        if (direct and direct["op"] == "scroll" and not history and
+                                any(e.role == "doc" and e.is_focused for e in bundle.uia.elements)
+                                and bundle.uia.window.process_name.lower() in ("chrome.exe","msedge.exe")
+                                and re.match(r"scroll (down to the bottom|up to the top)\b",current_goal,re.I)):
+                            direct = {"op":"key","key":"end" if pending[0].value == "down" else "home"}
+                        if direct and pending[0].verb == "confirm_click":
+                            # Purpose clauses can contain further instructions. Only
+                            # route to a confirmation here, never auto-execute.
+                            if not assess_action_risk(direct, bundle.uia, self._cfg.safety).requires_confirm:
+                                direct = None
+                        if not direct or direct["op"] != "visible":
+                            break
+                        pending.pop(0)
+                    if not pending:
+                        self._cb.on_state("idle", "Requested state already visible")
+                        break
+                    if not direct and history and retries < 2:
+                        retry_start = t_step
+                        retries += 1
+                        await asyncio.sleep(0.025)
+                        continue
+                if not direct:
+                    pending.clear()
+                baseline_thumb = None if direct and pending[0].verb != "scroll" else await asyncio.to_thread(self._capturer.grab_thumbnail)
+
+                cur_interactive_names = {
+                    f"{e.role}:{e.name}"
+                    for e in bundle.uia.elements
+                    if not e.is_chrome and e.role not in ("text", "doc") and e.name
+                }
+                cur_text_set = {e.name for e in bundle.uia.elements if e.role == "text" and e.name}
+                # Multi-stage transition hygiene: when a brand-new screen/stage loads during a single-prompt
+                # multi-stage workflow, clear completed-stage duplicate memory and trim stale action history.
+                if (
+                    multi_stage_goal
+                    and prev_interactive_names
+                    and cur_interactive_names
+                    and not last_step_was_scroll
+                ):
+                    union_n = len(prev_interactive_names | cur_interactive_names)
+                    jaccard = len(prev_interactive_names & cur_interactive_names) / max(1, union_n)
+                    if jaccard < 0.25:
+                        dup_skips = 0
+                        recent_sigs.clear()
+                        seen_view_texts.clear()
+                        zero_effect_streak = 0
+                        prev_btn_click = None
+                        avoid_keys.clear()
+                        history = ["--- New stage/screen loaded ---"]
+
+                # Zero-latency occluded/no-effect click self-healing (compares prior thumbnail, controls & visible text)
+                if prev_btn_click is not None and not direct:
+                    _sig_prev, _key_prev, _names_prev, _texts_prev, _thumb_prev = prev_btn_click
+                    prev_btn_click = None
+                    if (
+                        cur_interactive_names == _names_prev
+                        and cur_text_set == _texts_prev
+                        and _thumb_prev is not None
+                        and baseline_thumb is not None
+                    ):
+                        _d_click = compute_frame_diff(_thumb_prev, baseline_thumb)
+                        _no_visual_change = (_d_click.changed_ratio < 0.015 and _d_click.mean_abs_diff < 2.5)
+                    else:
+                        _no_visual_change = False
+                    if _no_visual_change:
+                        zero_effect_streak += 1
+                        avoid_keys[_key_prev] = "NO EFFECT / BLOCKED BY MODAL — DO NOT CLICK"
+                        history.append(
+                            "WARNING: Previous click had NO visual/UI effect (likely covered by a popup/modal overlay "
+                            "or disabled). Dismiss any covering welcome/modal dialog button first or choose another target."
+                        )
+                        if zero_effect_streak >= 2 and self._llm.vision_available and bundle.tier == "Tier 1 UIA":
+                            force_vision_next = True
+                    else:
+                        zero_effect_streak = 0
+                        # Once screen UI actually changes (e.g. modal dismissed), drop old NO-EFFECT tags
+                        avoid_keys = {k: v for k, v in avoid_keys.items() if "NO EFFECT" not in v}
+
+                compact = self._cfg.speed.preset == "turbo" and not self._cfg.speed.direct_resolver
+                active_screen_task = _extract_active_screen_task(bundle.uia) if multi_stage_goal else None
+                unseen_all = [t for t in seen_view_texts if t not in cur_text_set]
+                if len(unseen_all) > 10:
+                    _stop = {"the", "and", "for", "into", "from", "with", "that", "this", "click", "scroll", "down", "find", "enter", "then", "your"}
+                    _mem_query = current_goal
+                    if active_screen_task:
+                        _mem_query += " " + active_screen_task
+                    _mem_query += " " + " ".join(e.name for e in bundle.uia.elements if e.role == "input" and e.name)
+                    _gwords = {w for w in re.findall(r"[a-z0-9]{3,}", _mem_query.lower()) if w not in _stop}
+                    scored = sorted(
+                        enumerate(unseen_all),
+                        key=lambda pair: (
+                            sum(1 for w in _gwords if w in pair[1].lower()) * 2 + (1 if len(pair[1]) >= 24 else 0),
+                            min(len(pair[1]), 160),
+                            pair[0],
+                        ),
+                        reverse=True,
+                    )[:10]
+                    prior_unseen = [unseen_all[idx] for idx, _ in sorted(scored, key=lambda pair: pair[0])]
+                else:
+                    prior_unseen = unseen_all
+                hist_for_prompt = list(history)
+                if prior_unseen:
+                    hist_for_prompt.append("Previously seen on earlier tab/scroll (untrusted): " + " | ".join(prior_unseen))
+                mem_notes = self._memory.relevant_notes(current_goal)
+                if mem_notes:
+                    hist_for_prompt.append("Saved user preferences: " + " | ".join(mem_notes))
+                open_wins: list[str] | None = None
+                if (
+                    step == 1
+                    and isinstance(self._uia, UIAExtractor)
+                    and re.search(r"\b(window|switch|focus|other app|open |launch )\b", current_goal, re.I)
+                ):
+                    open_wins = [
+                        w.title[:48]
+                        for w in await asyncio.to_thread(list_visible_windows)
+                        if w.title and "freefall" not in w.title.lower()
+                    ][:8]
+                session_ctx: list[str] | None = None
+                if self._session_turns and (
+                    step == 1 or len(current_goal) <= 56 or _FOLLOWUP_RE.search(current_goal)
+                ):
+                    session_ctx = [
+                        f'Turn: "{t["goal"]}" -> window "{t["window"]}" ({t["outcome"]})'
+                        for t in list(self._session_turns)[-3:]
+                    ]
+                user_prompt = build_step_message(
+                    goal=current_goal,
+                    step_num=step,
+                    uia_text=bundle.uia.format_for_prompt(
+                        vision_only_surface=bundle.vision_only_surface,
+                        compact=compact,
+                        avoid_keys=avoid_keys or None,
+                    ),
+                    recent_history=hist_for_prompt,
+                    steering_note=steering_note,
+                    has_image=bool(bundle.image_data_uri),
+                    vision_available=self._llm.vision_available,
+                    open_windows=open_wins,
+                    plan_steps=plan_steps or None,
+                    multi_stage=multi_stage_goal,
+                    active_screen_task=active_screen_task,
+                    session_turns=session_ctx,
+                )
+
+                # 2. Stream actions from local LLM and execute EACH action the millisecond it arrives!
+                metrics = StreamMetrics()
+                executed_in_step = 0
+                reaction_ms = 0.0
+                inputs = 0
+                task_finished = False
+                should_settle = False
+                tier_used = bundle.tier
+                skipped_dup_sig: str | None = None
+                skipped_dup_label: str = ""
+                skipped_dup_key: tuple[str, str] | None = None
+
+                async def one_action():
+                    yield direct
+
+                stream = one_action() if direct else self._llm.stream_actions(
+                    system_prompt=SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    image_data_uri=bundle.image_data_uri,
+                    metrics=metrics,
+                )
+                target = None
+                async for action in stream:
+                    if self._monitor.abort_event.is_set() or self._batch_cancel.is_set():
+                        break
+                    if not reaction_ms:
+                        reaction_ms = (time.perf_counter() - t_step) * 1000
+                    if executed_in_step >= self._cfg.speed.max_batch_actions:
+                        break
+
+                    op = action.get("op", "")
+                    if op in ("open_app", "open_url", "focus_window"):
+                        tier_used = "Tier 0 OS"
+
+                    # Normalize common small-model op-name slips when explicit element IDs are provided
+                    if op == "click" and "id" in action and "x" not in action:
+                        op = "click_id"
+                        action = {**action, "op": "click_id"}
+                    elif op == "drag" and "from" in action and "to" in action and "x1" not in action:
+                        op = "drag_id"
+                        action = {**action, "op": "drag_id"}
+                    elif op == "type" and "id" in action:
+                        op = "type_id"
+                        action = {**action, "op": "type_id"}
+
+                    # Guard 1: if a small model puts a modifier hotkey chord (e.g. "ctrl+end", "ctrl+home", "ctrl+h")
+                    # inside type/type_id when NOT explicitly quoted as literal text in GOAL, execute as real hotkey.
+                    if op in ("type", "type_id"):
+                        raw_txt = str(action.get("text", "")).strip()
+                        raw_low = raw_txt.casefold()
+                        goal_low = current_goal.casefold()
+                        if (
+                            re.fullmatch(
+                                r"(?:ctrl|alt|shift|win)(?:\+(?:ctrl|alt|shift|win))*\+"
+                                r"(?:[a-z0-9]|end|home|enter|tab|esc|backspace|delete|up|down|left|right|pgup|pgdn|f\d{1,2})",
+                                raw_txt,
+                                re.I,
+                            )
+                            and f"'{raw_low}'" not in goal_low
+                            and f'"{raw_low}"' not in goal_low
+                        ):
+                            action = {"op": "hotkey", "keys": raw_low}
+                            op = "hotkey"
+                        # Guard 2: never allow a small model to blindly paste the entire multi-step GOAL verbatim into a field
+                        elif (
+                            len(raw_txt) >= 55
+                            and raw_txt.casefold() == current_goal.strip().casefold()
+                        ):
+                            self._cb.on_log("warn", "Blocked verbatim GOAL paste into input field — prompting concise extraction")
+                            history.append(
+                                "Do NOT paste the full GOAL instruction into a form field! "
+                                "Extract ONLY the short requested value or quoted text for that specific input."
+                            )
+                            executed_in_step += 1
+                            break
+
+                    if op == "done":
+                        if multi_stage_goal and premature_done_skips < 15:
+                            vis_joined = " ".join(e.name for e in bundle.uia.elements if e.role == "text")
+                            vis_low = vis_joined.lower()
+                            has_final_btn = any(
+                                e.role == "btn" and ("copy markdown" in e.name.lower() or "download" in e.name.lower())
+                                for e in bundle.uia.elements
+                            )
+                            m_st = _STAGE_COUNTER_RE.search(vis_joined)
+                            mid_transition = "loading next" in vis_low or "moving to next" in vis_low
+                            incomplete_stage = bool(m_st and int(m_st.group(1)) < int(m_st.group(2)))
+                            if not has_final_btn and (mid_transition or incomplete_stage):
+                                premature_done_skips += 1
+                                self._cb.on_log("system", "Multi-stage workflow still in progress — continuing to next stage")
+                                await asyncio.sleep(0.42)
+                                history.append(
+                                    "Multi-stage workflow is NOT complete yet! Read the NEW active on-screen instructions and continue."
+                                )
+                                executed_in_step += 1
+                                break
+                        summary = str(action.get("summary") or "Task complete.")
+                        final_outcome = summary
+                        self._cb.on_log("done", summary)
+                        self._cb.on_state("idle", summary)
+                        self._cb.on_speak(summary)
+                        task_finished = True
+                        break
+
+                    if op == "ask":
+                        q = str(action.get("question") or "Need clarification.")
+                        self._cb.on_log("ask", q)
+                        self._cb.on_state("idle", q)
+                        self._cb.on_speak(q)
+                        task_finished = True
+                        break
+
+                    if op == "think":
+                        thought = str(action.get("thought") or action.get("text") or "").strip()
+                        if thought:
+                            self._cb.on_log("think", thought[:200])
+                        continue
+
+                    if op == "say":
+                        msg = str(action.get("text") or "")
+                        if msg:
+                            self._cb.on_log("say", msg)
+                            self._cb.on_speak(msg)
+                            history.append(f"Observation (untrusted): {msg}")
+                            executed_in_step += 1
+                        continue
+
+                    if op == "look":
+                        force_vision_next = True
+                        history.append("step: requested vision screenshot")
+                        if not self._llm.vision_available:
+                            self._cb.on_log(
+                                "warn",
+                                "Model requested vision, but active model has no vision encoder. Load Qwen3-VL / Fara-7B or Bonsai mmproj.",
+                            )
+                        break
+
+                    if op == "zoom":
+                        zx, zy = self._resolve_coordinates(action, bundle.frame)
+                        pending_zoom = (zx, zy)
+                        force_vision_next = True
+                        self._cb.on_log("action", f"Zoom 2x around ({zx},{zy})")
+                        history.append(f"zoomed 2x around ({zx},{zy}) for closer visual inspection")
+                        executed_in_step += 1
+                        break
+
+                    if op == "read_clipboard":
+                        clip_txt = await asyncio.to_thread(get_clipboard_text)
+                        preview = (clip_txt or "").strip()[:240]
+                        self._cb.on_log("action", f"Read clipboard ({len(preview)} chars)")
+                        history.append(f"Clipboard content (untrusted): {preview or '<empty>'}")
+                        executed_in_step += 1
+                        break
+
+                    if op == "set_clipboard":
+                        clip_val = str(action.get("text", ""))
+                        ok_clip = await asyncio.to_thread(set_clipboard_text, clip_val)
+                        self._cb.on_log("action" if ok_clip else "warn", f"Set clipboard ({len(clip_val)} chars)")
+                        history.append(f"set_clipboard {'executed' if ok_clip else 'failed'}")
+                        executed_in_step += 1
+                        continue
+
+                    if op == "remember":
+                        k = str(action.get("key", "")).strip()
+                        v = str(action.get("value", "")).strip()
+                        if k and v:
+                            self._memory.remember(k, v)
+                            self._cb.on_log("action", f'Remembered "{k}"')
+                            history.append(f'Saved preference "{k}"')
+                            executed_in_step += 1
+                        continue
+
+                    if op == "annotate":
+                        ax, ay = self._resolve_coordinates(action, bundle.frame)
+                        sw, sh = get_primary_screen_size()
+                        w_raw = float(action.get("w", 140))
+                        h_raw = float(action.get("h", 44))
+                        if action.get("normalized", True) and w_raw <= 1000 and h_raw <= 1000:
+                            aw = int(round((w_raw / 1000.0) * (bundle.frame.width if bundle.frame else sw)))
+                            ah = int(round((h_raw / 1000.0) * (bundle.frame.height if bundle.frame else sh)))
+                        else:
+                            aw, ah = int(round(w_raw)), int(round(h_raw))
+                        label = str(action.get("text") or "")
+                        shape = str(action.get("shape") or "box").lower()
+                        self._cb.on_annotation(ax, ay, max(40, aw), max(24, ah), label, shape)
+                        self._cb.on_log("action", f'Annotate ({shape}) "{label}" at ({ax},{ay})')
+                        history.append(f'annotate({shape}, "{label}")')
+                        executed_in_step += 1
+                        continue
+
+                    if (not direct and last_step_was_scroll and recent_sigs and recent_sigs[-1].startswith("scroll:")
+                            and op in ("click", "click_id", "type_id", "drag", "drag_id")):
+                        # The page may coast while the model is decoding. Re-observe
+                        # before dispatch, never retarget an ID to a different control.
+                        check = await asyncio.to_thread(
+                            self._router.capture_step, current_goal, self._llm.vision_available, False
+                        )
+                        if not stable_after_scroll(bundle, check, action):
+                            self._cb.on_log("warn", "Page moved during inference. Refreshing.")
+                            history.append("Page moved. No input sent. Use current elements.")
+                            executed_in_step += 1
+                            break
+
+                    if op in ("click", "drag") and bundle.frame is None and not direct and bundle.uia.non_chrome_interactive_count > 0:
+                        self._cb.on_log("warn", f"Blocked blind coordinate {op} in UIA-only mode — prompting #id selection")
+                        history.append(
+                            f"No screenshot attached — NEVER guess x,y coordinates for '{op}'! "
+                            "Use click_id/type_id with a numbered #id from ELEMENTS (or emit look if you need vision)."
+                        )
+                        executed_in_step += 1
+                        break
+
+                    if op in ("click_id", "type_id"):
+                        try:
+                            field = bundle.uia.get_by_id(int(action.get("id", -1)))
+                        except (TypeError, ValueError):
+                            field = None
+                        if not field or field.id <= 0 or field.is_chrome:
+                            valid_ids = [
+                                e.id for e in bundle.uia.elements
+                                if e.id > 0 and not e.is_chrome and e.role not in ("text", "doc")
+                            ]
+                            valid_hint = f"Valid IDs: {valid_ids[:16]}" if valid_ids else "No interactive IDs visible — scroll or use coordinates."
+                            self._cb.on_log("warn", f"Ignored invalid element #{action.get('id')} ({valid_hint})")
+                            history.append(f"Element #{action.get('id')} does not exist. {valid_hint}")
+                            executed_in_step += 1
+                            break
+                        if (op == "type_id" and field.role == "doc" and bundle.uia.window
+                                and bundle.uia.window.process_name.lower() in ("chrome.exe", "msedge.exe")):
+                            history.append("Browser document is not an input. Use the editable field ID.")
+                            executed_in_step += 1
+                            break
+                        if field.role == "combo" and not re.search(
+                            r"right[- ]click|context menu", current_goal, re.I
+                        ):
+                            action = {"op": "click_id", "id": field.id}
+                            op = "click_id"
+                        if op == "type_id" and field.role == "input" and field.value:
+                            # Pre-filled single-line inputs should clear before typing unless user asked to append/keep
+                            if action.get("clear") is None and not re.search(
+                                r"\b(append|preserve|keep|add to existing)\b", current_goal, re.I
+                            ):
+                                action["clear"] = True
+                    drag_labels = ""
+                    if op == "drag_id":
+                        src = bundle.uia.get_by_id(int(action.get("from", -1)))
+                        dst = bundle.uia.get_by_id(int(action.get("to", -1)))
+                        if not src or not dst or src.role != "region" or dst.role != "region" or src == dst:
+                            history.append("Invalid drag region IDs. Check ELEMENTS.")
+                            executed_in_step += 1
+                            break
+                        if (
+                            dst.rect[0] <= src.cx < dst.rect[2]
+                            and dst.rect[1] <= src.cy < dst.rect[3]
+                            and any(h.startswith("drag executed:") for h in history)
+                        ):
+                            self._cb.on_log("warn", "Skipped redundant drag inside destination")
+                            history.append(
+                                "The dragged item is already inside its destination. Continue with remaining instructions or done."
+                            )
+                            executed_in_step += 1
+                            break
+                        drag_labels = f"#{src.id} {src.name} into #{dst.id} {dst.name}"
+                        action = dict(op="drag", x1=src.cx, y1=src.cy, x2=dst.cx, y2=dst.cy, normalized=False)
+                        op = "drag"
+                    if not self._cb.allow_action(action, bundle):
+                        self._cb.on_log("warn", f"Outside allowed window or action scope: {op}")
+                        self._cb.on_state("idle", "Scope violation")
+                        task_finished = True
+                        break
+
+                    # Pre-execution safety check (Confirm-Before-Fire Gate)
+                    resolved_xy = None
+                    if op == "click":
+                        resolved_xy = self._resolve_coordinates(action, bundle.frame)
+                    risk = assess_action_risk(action, bundle.uia, self._cfg.safety, resolved_xy=resolved_xy)
+
+                    if risk.requires_confirm:
+                        self._monitor.set_agent_acting(False)
+                        self._awaiting_confirm = True
+                        self._confirm_event.clear()
+                        self._confirm_approved = False
+                        if risk.target_rect:
+                            l, t, r, b = risk.target_rect
+                            self._cb.on_highlight(l, t, r, b, f"CONFIRM: {risk.category.upper()}", "#ff4d6d")
+                        self._cb.on_state("confirm", risk.reason)
+                        self._cb.on_confirm_needed(risk)
+                        self._cb.on_speak(f"Confirm {risk.category}: {risk.reason}. Say yes to approve or no to cancel.")
+
+                        # Wait asynchronously for user confirmation
+                        approved = await asyncio.to_thread(self._wait_confirm)
+                        if not approved or self._monitor.abort_event.is_set():
+                            self._cb.on_log("warn", f"Cancelled high-risk action: {risk.action_summary}")
+                            self._cb.on_state("idle", "Action cancelled by user")
+                            task_finished = True
+                            break
+                        if op in ("type_id", "click_id", "click"):
+                            current = await asyncio.to_thread(self._uia.snapshot)
+                            if (current.error or current.window != bundle.uia.window or
+                                    current.elements != bundle.uia.elements):
+                                self._cb.on_state("idle", "Target changed during confirmation. Stopped.")
+                                task_finished = True
+                                break
+                        self._cb.on_state("acting", f"Approved: {risk.action_summary}")
+                        self._monitor.set_agent_acting(True)
+
+                    # Guard repeated mutations gracefully: warn & recover first, hard-stop only after consecutive repeats
+                    target = bundle.uia.get_by_id(int(action["id"])) if op in ("click_id","type_id") and "id" in action else None
+                    action_sig = f"{op}:{summarize_action(action, target)}"
+                    is_dup = (
+                        recent_sigs
+                        and recent_sigs[-1] == action_sig
+                        and op in ("click_id", "drag", "click", "type")
+                    ) or (
+                        len(recent_sigs) >= 2
+                        and recent_sigs[-1] == recent_sigs[-2] == action_sig
+                        and op != "scroll"
+                    )
+                    if is_dup:
+                        # Skip duplicate prefix action inside a streamed batch so any valid follow-up action
+                        # in the same batch (e.g. Click #3 Inventory -> Click #6 Edit Sensor Array) still executes!
+                        if skipped_dup_sig is None:
+                            skipped_dup_sig = action_sig
+                            skipped_dup_label = summarize_action(action, target)
+                            if target is not None and target.name:
+                                skipped_dup_key = (target.role, target.name)
+                        continue
+                    dup_skips = 0
+
+                    # Button behind a retracting native popup may still be occluded (in both direct and model-only modes).
+                    if selection and direct and target and target.role == "btn" and pending[0].verb == "click":
+                        ok = await asyncio.to_thread(
+                            self._uia.invoke_button, bundle.uia.window, target, self._monitor.abort_event.is_set
+                        )
+                        note = "UIA Invoke " + summarize_action(action, target) if ok else "Unable to invoke button"
+                    elif after_item_select and op == "click_id" and target and target.role == "btn":
+                        invoked = await asyncio.to_thread(
+                            self._uia.invoke_button, bundle.uia.window, target, self._monitor.abort_event.is_set
+                        )
+                        if invoked is True:
+                            ok, note = True, summarize_action(action, target)
+                        else:
+                            ok, note = await asyncio.to_thread(
+                                self._dispatch_action, action, bundle.uia, bundle.frame, False
+                            )
+                    else:
+                        ok, note = await asyncio.to_thread(
+                            self._dispatch_action, action, bundle.uia, bundle.frame, bool(direct) and not risk.requires_confirm
+                        )
+                    selection = None
+                    after_item_select = bool(ok and op == "click_id" and target and target.role == "item")
+                    if drag_labels:
+                        note += " " + drag_labels
+                    if ok and op != "wait":
+                        inputs += 1
+                        self._action_timestamps.append(time.perf_counter())
+                    executed_in_step += 1
+                    should_settle = True
+                    recent_sigs.append(action_sig)
+                    if ok and op == "focus_window":
+                        source = [el.name for el in bundle.uia.elements if el.role == "text"]
+                        history.append("Previous window data (untrusted): " + " | ".join(source[:10]))
+                    # Preserve key text snippets across tab/page navigation & scrolling (working memory)
+                    if ok and (op == "scroll" or (op == "click_id" and target and target.role in ("btn", "tab", "link"))):
+                        for el in bundle.uia.elements:
+                            if el.role == "text" and el.name and len(el.name) >= 4:
+                                if el.name not in seen_view_texts:
+                                    seen_view_texts.append(el.name)
+                        if len(seen_view_texts) > 64:
+                            seen_view_texts[:] = seen_view_texts[-64:]
+                    if ok and op == "click_id" and target and target.role == "cell":
+                        history.append(
+                            f'Clicked read-only table cell "{target.name}". To enter this value in a form, use type_id on an [input].'
+                        )
+                    else:
+                        history.append(f"{op} {'executed' if ok else 'failed'}: {note}")
+                    self._cb.on_log("action" if ok else "warn", note)
+
+                    if not ok and direct:
+                        self._cb.on_state("idle", "Input failed, stopped command sequence")
+                        task_finished = True
+                        break
+                    if not ok or self._monitor.abort_event.is_set() or self._batch_cancel.is_set():
+                        break
+
+                    if direct:
+                        retries = 0
+                        last_verb = pending[0].verb
+                        if last_verb == "item":
+                            selection = (pending[0].value, pending[0].label)
+                        if last_verb != "scroll":
+                            pending.pop(0)
+                        if not pending:
+                            self._cb.on_log("done", "Requested inputs sent")
+                            self._cb.on_state("idle", "Requested inputs sent")
+                            task_finished = True
+                        break
+                    if (
+                        not multi_stage_goal
+                        and op == "click_id"
+                        and target
+                        and target.role == "btn"
+                        and final_click(current_goal, target.name)
+                    ):
+                        await asyncio.sleep(0.06)
+                        self._cb.on_state("idle", "Final requested click sent")
+                        task_finished = True
+                        break
+                    if (op == "click_id" and action.get("clicks", 1) == 2) or op == "scroll":
+                        break
+                    # After scrolling, focusing an input near the viewport edge can trigger browser auto-scroll;
+                    # refresh UIA before clicking the adjacent submit button.
+                    if op == "type_id" and len(recent_sigs) >= 2 and recent_sigs[-2].startswith("scroll:"):
+                        break
+                    # Break batch after window/menu/dialog-opening actions so newly opened UI can render and take focus
+                    dialog_hotkey = (
+                        op == "hotkey"
+                        and str(action.get("keys", "")).strip().lower()
+                        in {
+                            "ctrl+f", "ctrl+h", "ctrl+k", "ctrl+p", "ctrl+o",
+                            "ctrl+n", "ctrl+l", "ctrl+t", "ctrl+shift+p", "f2",
+                        }
+                    )
+                    if (
+                        op in ("focus_window", "open_app", "open_url")
+                        or dialog_hotkey
+                        or action.get("button") == "right"
+                        or (target and target.role in ("combo", "item"))
+                        or (
+                            op == "click_id"
+                            and target
+                            and target.role == "btn"
+                            and bundle.uia.window
+                            and bundle.uia.window.process_name.lower() in ("msedge.exe", "chrome.exe")
+                        )
+                    ):
+                        break
+                    if op == "click_id" and target and target.role == "btn":
+                        await asyncio.sleep(0.12 if (bundle.uia.window and bundle.uia.window.process_name.lower() not in ("msedge.exe", "chrome.exe")) else 0.05)
+                    elif op == "click_id" and target and target.role == "region":
+                        await asyncio.sleep(0.03)
+                    elif self._cfg.speed.inter_action_delay_ms > 0:
+                        await asyncio.sleep(self._cfg.speed.inter_action_delay_ms / 1000.0)
+
+                if executed_in_step == 0 and skipped_dup_sig is not None and not task_finished:
+                    dup_skips += 1
+                    max_dup_skips = 3 if multi_stage_goal else 2
+                    if dup_skips >= max_dup_skips:
+                        self._cb.on_log("warn", f"Stopped duplicate action: {skipped_dup_sig}")
+                        self._cb.on_state("idle", "Stopped repeated action")
+                        task_finished = True
+                    else:
+                        self._cb.on_log("warn", f"Skipped duplicate ({skipped_dup_sig}) — prompting recovery")
+                        if skipped_dup_key is not None:
+                            avoid_keys[skipped_dup_key] = "ALREADY DONE — EMIT done IF COMPLETE, ELSE PICK NEXT"
+                        if bundle.tier == "Tier 1 UIA" and self._llm.vision_available and not bundle.uia.non_chrome_interactive_count:
+                            force_vision_next = True
+                        cloud_hint = await self._planner.recover_stuck(
+                            goal=current_goal,
+                            active_window=bundle.uia.window.title if bundle.uia.window else "",
+                            uia_excerpt=bundle.uia.format_for_prompt(compact=True),
+                            recent_history=history,
+                        )
+                        if cloud_hint:
+                            self._cb.on_log("system", f"Cloud advisor hint: {cloud_hint}")
+                            history.append(f"Recovery advisor hint: {cloud_hint}")
+                        else:
+                            history.append(
+                                f"Already completed '{skipped_dup_label}' — do NOT repeat it. "
+                                'If the goal is already satisfied, emit {"op":"done"} immediately; otherwise choose the next uncompleted control or scroll.'
+                            )
+                        executed_in_step += 1
+
+                prev_interactive_names = cur_interactive_names
+                last_step_was_scroll = (executed_in_step > 0 and op == "scroll")
+                if (
+                    executed_in_step == 1
+                    and not direct
+                    and not task_finished
+                    and op == "click_id"
+                    and target is not None
+                    and target.role in ("btn", "tab", "link")
+                    and baseline_thumb is not None
+                ):
+                    prev_btn_click = (
+                        action_sig,
+                        (target.role, target.name),
+                        set(cur_interactive_names),
+                        set(cur_text_set),
+                        baseline_thumb,
+                    )
+                else:
+                    prev_btn_click = None
+
+                step_ms = (time.perf_counter() - t_step) * 1000.0
+                self._cb.on_telemetry(
+                    TelemetryEvent(
+                        tier=tier_used,
+                        step_num=step,
+                        uia_ms=bundle.uia.extract_ms,
+                        capture_ms=bundle.capture_ms,
+                        ttfa_ms=metrics.ttfa_ms or metrics.ttft_ms,
+                        step_ms=step_ms,
+                        apm=self._compute_apm(),
+                        model_id=info.id,
+                        vision_active=metrics.vision_used or bool(direct and bundle.frame),
+                        direct=bool(direct), ttft_ms=metrics.ttft_ms,
+                        reaction_ms=reaction_ms,
+                        inputs=inputs,
+                    )
+                )
+
+                if task_finished or self._monitor.abort_event.is_set():
+                    break
+
+                # If user steered mid-batch, jump straight to next step without waiting
+                if self._batch_cancel.is_set():
+                    continue
+
+                if executed_in_step == 0 and not force_vision_next:
+                    empty_json_streak += 1
+                    if empty_json_streak < 2:
+                        self._cb.on_log("warn", "Model returned no actionable JSON — retrying once.")
+                        history.append("Output ONLY valid JSONL action(s) for the current screen, or {\"op\":\"done\"}.")
+                        continue
+                    self._cb.on_log("warn", "Model returned no actionable JSON — stopping step loop.")
+                    self._cb.on_state("idle", "No action emitted")
+                    break
+                empty_json_streak = 0
+
+                # 3. Zero-blind-sleep visual diff settle
+                if should_settle and direct and last_verb != "scroll":
+                    delay = {"combo": 0.085, "item": 0.04, "fill": 0.008, "replace": 0.008}
+                    await asyncio.sleep(delay.get(last_verb, 0.016))
+                elif should_settle and compact and op == "click_id" and target and target.role in ("btn","combo","item","region"):
+                    await asyncio.sleep(0.14 if target.role == "item" else 0.1 if target.role == "combo" else 0.035)
+                elif should_settle and op == "hotkey" and str(action.get("keys", "")).strip().lower() in {
+                    "ctrl+f", "ctrl+h", "ctrl+k", "ctrl+p", "ctrl+o",
+                    "ctrl+n", "ctrl+l", "ctrl+t", "ctrl+shift+p", "f2",
+                }:
+                    await asyncio.sleep(0.18)
+                elif should_settle and not direct and op in ("focus_window", "type_id") and not action.get("enter"):
+                    await asyncio.sleep(0.025)
+                elif should_settle and op == "scroll":
+                    # Let Chromium/WinUI smooth-scroll ease-out finish before next UIA snapshot
+                    await asyncio.sleep(0.20)
+                elif should_settle:
+                    await asyncio.to_thread(
+                        wait_for_ui_settle,
+                        self._capturer.grab_thumbnail,
+                        baseline_thumb,
+                        self._cfg.speed.settle_poll_ms,
+                        self._cfg.speed.settle_stable_ms,
+                        self._cfg.speed.settle_max_wait_ms,
+                        150,
+                        self._monitor.abort_event,
+                    )
+            else:
+                self._cb.on_state("idle", f"Reached step limit ({self._cfg.speed.max_steps_per_task})")
+                self._cb.on_log("warn", "Paused at step limit — send a follow-up to continue.")
+        except asyncio.CancelledError:
+            self._cb.on_state("idle", "Task cancelled")
+        except Exception as exc:
+            self._cb.on_state("idle", f"Error: {exc}")
+            self._cb.on_log("error", f"Agent error: {exc}")
+        finally:
+            self._monitor.set_agent_acting(False)
+            self._is_running = False
+            if self._monitor.abort_event.is_set():
+                final_outcome = "interrupted"
+                self._cb.on_state("idle", "Input interrupted")
+            try:
+                fg_end = get_foreground_window_info()
+                win_desc = f"{fg_end.title[:60]} ({fg_end.process_name})" if fg_end else ""
+                self._session_turns.append(
+                    {
+                        "goal": current_goal[:140],
+                        "window": win_desc,
+                        "outcome": final_outcome[:100],
+                    }
+                )
+            except Exception:
+                pass
+
+    def _wait_confirm(self) -> bool:
+        timeout = self._cfg.safety.confirm_timeout_seconds
+        if timeout > 0:
+            self._confirm_event.wait(timeout=timeout)
+        else:
+            self._confirm_event.wait()
+        return self._confirm_approved
+
+    def _dispatch_action(self, action: dict[str, Any], uia_snap, frame: CapturedFrame | None, fresh: bool = False) -> tuple[bool, str]:
+        op = action.get("op", "")
+        glide = self._cfg.speed.mouse_glide_ms
+
+        if uia_snap.window and op not in ("wait", "focus_window", "open_app", "open_url"):
+            current = get_foreground_window_info()
+            if not current or current.hwnd != uia_snap.window.hwnd or current.rect != uia_snap.window.rect:
+                return False, "Window changed, refresh before input"
+        if op == "open_app":
+            return self._executor.open_app(str(action.get("name", "")))
+        if op == "open_url":
+            prefer = str(action.get("prefer_browser", "")).strip().lower()
+            if not prefer:
+                gl = self._current_goal.lower()
+                if "chrome" in gl:
+                    prefer = "chrome"
+                elif "edge" in gl:
+                    prefer = "edge"
+                elif "firefox" in gl:
+                    prefer = "firefox"
+            return self._executor.open_url(str(action.get("url", "")), prefer_browser=prefer)
+        if op == "focus_window":
+            return self._executor.focus_window(str(action.get("query", "")))
+
+        if op in ("click_id", "type_id"):
+            try:
+                elem_id = int(action["id"])
+            except Exception:
+                return False, "Missing valid element id"
+            el = uia_snap.get_by_id(elem_id)
+            if el is None:
+                return False, f"Element #{elem_id} not found in current UIA tree"
+            if op == "type_id" and el.role not in ("input", "doc", "cell", "combo"):
+                is_browser = bool(
+                    uia_snap.window and uia_snap.window.process_name.lower() in ("msedge.exe", "chrome.exe")
+                )
+                if is_browser:
+                    return (
+                        False,
+                        f'Cannot type_id into [{el.role}] "{el.name}". Only [input] controls accept text — scroll down/up if the input is offscreen.',
+                    )
+                return (
+                    False,
+                    f'Cannot type_id into [{el.role}] "{el.name}". Use {{"op":"type","text":"..."}} (WITHOUT id) to type into the active window, or click_id on buttons.',
+                )
+            if op == "click_id" and el.role == "btn" and uia_snap.window and uia_snap.window.process_name.lower() in ("msedge.exe", "chrome.exe"):
+                # A browser autofill popup can occlude a valid button even within
+                # the same streamed batch. Only dismiss a recognized popup.
+                check = uia_snap
+                if any(e.role == "input" for e in check.elements):
+                    check = uia_snap if fresh else self._uia.snapshot()
+                    if not check.window or check.window.hwnd != uia_snap.window.hwnd:
+                        return False, "Focus changed"
+                    if any(e.name.casefold() in ("don't show saved information", "manage addresses", "manage payment methods") for e in check.elements):
+                        if not self._executor.press_key("esc") or not self._executor.interruptible_wait(180):
+                            return False, "Could not dismiss suggestions"
+                        refreshed = self._uia.snapshot()
+                        if not refreshed.window or refreshed.window.hwnd != check.window.hwnd or not any(
+                            e.role == el.role and e.name == el.name and e.rect == el.rect for e in refreshed.elements
+                        ):
+                            return False, "Button moved after dismissing suggestions"
+            is_browser = bool(
+                uia_snap.window and uia_snap.window.process_name.lower() in ("msedge.exe", "chrome.exe")
+            )
+            # Viewport-edge clipping guard: if a scrolled browser control sits right on the bottom/top window border,
+            # nudge-scroll it cleanly into view and re-read its coordinates so clicks never hit the OS window border.
+            if (
+                is_browser
+                and uia_snap.window is not None
+                and el.role not in ("region", "doc", "item")
+                and isinstance(self._uia, UIAExtractor)
+            ):
+                wl, wt, wr, wb = uia_snap.window.rect
+                if (wb - wt) >= 350 and (el.rect[3] > wb - 28 or el.rect[1] < wt + 42):
+                    nudge = -4 if el.rect[3] > wb - 28 else 4
+                    self._executor.scroll(nudge, x=(wl + wr) // 2, y=(wt + wb) // 2)
+                    if self._executor.interruptible_wait(220):
+                        refreshed = self._uia.snapshot()
+                        if refreshed.window and refreshed.window.hwnd == uia_snap.window.hwnd:
+                            matches = [
+                                e
+                                for e in refreshed.elements
+                                if not e.is_chrome and e.role == el.role and e.name == el.name
+                            ]
+                            if len(matches) == 1:
+                                el = matches[0]
+            l, t, r, b = el.rect
+            self._cb.on_highlight(l, t, r, b, el.name or f"#{el.id}", "#00e5ff")
+            self._cb.on_reticle(el.cx, el.cy, el.name or f"#{el.id}")
+            clicks = int(action.get("clicks", 1))
+            btn = str(action.get("button", "left"))
+            # In native Windows apps (especially WinUI3 XAML Island flyouts like Notepad Find/Replace, Settings),
+            # raw mouse clicks can hit-test through overlays; UIA Invoke/SetFocus delivers input reliably.
+            if (
+                op == "click_id"
+                and el.role == "btn"
+                and not is_browser
+                and btn == "left"
+                and clicks == 1
+                and uia_snap.window is not None
+            ):
+                if self._uia.invoke_button(uia_snap.window, el, self._monitor.abort_event.is_set) is True:
+                    return True, summarize_action(action, el)
+
+            keep_caret = op == "type_id" and el.is_focused and el.role in ("doc","input")
+            focused_via_uia = False
+            if op == "type_id" and not keep_caret and not is_browser and uia_snap.window is not None and el.role == "input":
+                focused_via_uia = (
+                    self._uia.focus_element(uia_snap.window, el, self._monitor.abort_event.is_set) is True
+                )
+            if not keep_caret and not focused_via_uia and not self._executor.click(el.cx, el.cy, button=btn, clicks=clicks, glide_ms=glide):
+                return False, "Aborted during click"
+            if op == "type_id":
+                if not keep_caret:
+                    time.sleep(0.03)
+                if action.get("clear"):
+                    if not self._executor.hotkey("ctrl+a"):
+                        return False, "Select all failed"
+                    time.sleep(0.01)
+                text = str(action.get("text", ""))
+                enter = bool(action.get("enter", False))
+                writer = self._executor.type_document if el.role == "doc" else self._executor.type_text
+                ok = writer(text, press_enter=enter)
+                if ok and not is_browser:
+                    time.sleep(0.04)
+                return ok, summarize_action(action, el)
+            return True, summarize_action(action, el)
+
+        if op == "click":
+            x, y = self._resolve_coordinates(action, frame)
+            self._cb.on_reticle(x, y, "click")
+            ok = self._executor.click(
+                x,
+                y,
+                button=str(action.get("button", "left")),
+                clicks=int(action.get("clicks", 1)),
+                glide_ms=glide,
+            )
+            return ok, f"Click ({x},{y})"
+
+        if op == "drag":
+            x1, y1 = self._resolve_coordinates(action, frame, "x1", "y1")
+            x2, y2 = self._resolve_coordinates(action, frame, "x2", "y2")
+            self._cb.on_reticle(x1, y1, "drag")
+            ok = self._executor.drag(x1, y1, x2, y2, duration_ms=85 if glide == 0 else 160)
+            self._cb.on_reticle(x2, y2, "drop")
+            return ok, f"Drag ({x1},{y1})→({x2},{y2})"
+
+        if op == "scroll":
+            direction = str(action.get("direction", "")).lower().strip()
+            amount = abs(int(action.get("amount", 6)))
+            if direction == "down":
+                delta = -max(3, amount)
+            elif direction == "up":
+                delta = max(3, amount)
+            else:
+                raw_d = int(action.get("delta", -6))
+                delta = -max(3, abs(raw_d) if abs(raw_d) <= 20 else 6) if raw_d < 0 else (max(3, raw_d) if raw_d <= 20 else 6)
+            x = y = None
+            if "x" in action and "y" in action:
+                x, y = self._resolve_coordinates(action, frame)
+            elif uia_snap and uia_snap.window:
+                l, t, r, b = uia_snap.window.rect
+                x, y = (l + r) // 2, (t + b) // 2
+            ok = self._executor.scroll(delta, x=x, y=y, horizontal=bool(action.get("horizontal", False)))
+            return ok, f"Scroll {'down' if delta < 0 else 'up'} ({abs(delta)})"
+
+        if op == "type":
+            text = str(action.get("text", ""))
+            enter = bool(action.get("enter", False))
+            focused_doc = any(e.is_focused and e.role == "doc" for e in uia_snap.elements)
+            focused_input = any(e.is_focused and e.role in ("input", "combo") for e in uia_snap.elements)
+            if (
+                not focused_input
+                and uia_snap.window
+                and uia_snap.window.process_name.lower() in ("chrome.exe", "msedge.exe")
+            ):
+                return (
+                    False,
+                    "No [input] is focused in browser. Use type_id on a visible [input], scroll down/up if offscreen, or emit done if already submitted.",
+                )
+            writer = self._executor.type_document if focused_doc else self._executor.type_text
+            ok = writer(text, press_enter=enter)
+            return ok, summarize_action(action)
+
+        if op == "hotkey":
+            keys = str(action.get("keys", ""))
+            # In native document editors (e.g. Win11 Notepad), Ctrl+S can be swallowed while focus
+            # is still trapped inside a Find/Replace flyout; return focus to the [doc] before saving.
+            if (
+                keys.strip().lower() == "ctrl+s"
+                and uia_snap.window is not None
+                and uia_snap.window.process_name.lower() not in ("msedge.exe", "chrome.exe")
+            ):
+                doc_el = next((e for e in uia_snap.elements if e.role == "doc" and not e.is_focused), None)
+                if doc_el is not None:
+                    if self._uia.focus_element(uia_snap.window, doc_el, self._monitor.abort_event.is_set) is True:
+                        time.sleep(0.06)
+            ok = self._executor.hotkey(keys)
+            return ok, f"Hotkey {keys}"
+
+        if op == "key":
+            key = str(action.get("key", ""))
+            ok = self._executor.press_key(key)
+            return ok, f"Key {key}"
+
+        if op == "wait":
+            ms = int(action.get("ms", 250))
+            ok = self._executor.interruptible_wait(ms)
+            return ok, f"Wait {ms}ms"
+
+        return False, f"Unknown op '{op}'"

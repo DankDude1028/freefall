@@ -1,0 +1,7 @@
+{
+  "model": "gemma-4-e4b",
+  "error": "Desktop input interrupted. Stopped gauntlet.",
+  "tasks_passed": 0,
+  "tasks_total": 20,
+  "pass_rate_pct": 0.0
+}

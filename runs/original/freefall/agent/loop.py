@@ -1,0 +1,597 @@
+"""Real-time closed-loop agent controller with streaming dispatch, mid-task steering, and safety confirmations."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+import threading
+import time
+from typing import Any, Callable
+
+from freefall.agent.router import PerceptionRouter
+from freefall.agent.safety import RiskAssessment, assess_action_risk, summarize_action
+from freefall.capture.diff import wait_for_ui_settle
+from freefall.capture.screen import CapturedFrame, ScreenCapturer
+from freefall.capture.uia import UIAExtractor
+from freefall.config import FreefallConfig
+from freefall.input.executor import InputExecutor
+from freefall.input.monitor import HardwareSafetyMonitor
+from freefall.llm.client import LocalLLMClient, ModelInfo, StreamMetrics
+from freefall.llm.prompts import SYSTEM_PROMPT, build_step_message
+from freefall.win32_utils import get_primary_screen_size
+
+
+@dataclass(slots=True)
+class TelemetryEvent:
+    tier: str
+    step_num: int
+    uia_ms: float
+    capture_ms: float
+    ttfa_ms: float
+    step_ms: float
+    apm: float
+    model_id: str
+    vision_active: bool
+
+
+@dataclass(slots=True)
+class AgentCallbacks:
+    on_state: Callable[[str, str], None] = lambda state, detail: None
+    on_log: Callable[[str, str], None] = lambda kind, msg: None
+    on_reticle: Callable[[int, int, str], None] = lambda x, y, label: None
+    on_highlight: Callable[[int, int, int, int, str, str], None] = lambda l, t, r, b, label, color: None
+    on_annotation: Callable[[int, int, int, int, str, str], None] = lambda x, y, w, h, text, shape: None
+    on_telemetry: Callable[[TelemetryEvent], None] = lambda ev: None
+    on_confirm_needed: Callable[[RiskAssessment], None] = lambda risk: None
+    on_model_ready: Callable[[ModelInfo], None] = lambda info: None
+    on_speak: Callable[[str], None] = lambda text: None
+
+
+class AgentController:
+    """Runs the async agent loop on a dedicated background thread for 60 FPS UI responsiveness."""
+
+    def __init__(
+        self,
+        cfg: FreefallConfig,
+        capturer: ScreenCapturer,
+        uia: UIAExtractor,
+        executor: InputExecutor,
+        monitor: HardwareSafetyMonitor,
+        callbacks: AgentCallbacks | None = None,
+    ) -> None:
+        self._cfg = cfg
+        self._capturer = capturer
+        self._uia = uia
+        self._executor = executor
+        self._monitor = monitor
+        self._cb = callbacks or AgentCallbacks()
+        self._router = PerceptionRouter(cfg, capturer, uia)
+        self._llm = LocalLLMClient(cfg.llm)
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+
+        self._active_task: asyncio.Task | None = None
+        self._steering_lock = threading.Lock()
+        self._pending_steering: str | None = None
+        self._batch_cancel = threading.Event()
+
+        self._confirm_event = threading.Event()
+        self._confirm_approved = False
+        self._awaiting_confirm = False
+
+        self._action_timestamps: deque[float] = deque(maxlen=60)
+        self._is_running = False
+
+    @property
+    def is_running(self) -> bool:
+        return self._is_running
+
+    @property
+    def awaiting_confirm(self) -> bool:
+        return self._awaiting_confirm
+
+    @property
+    def llm_client(self) -> LocalLLMClient:
+        return self._llm
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run_loop_thread, name="freefall-agent", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=3.0)
+        # Warm up LLM discovery immediately in background
+        self._schedule(self._probe_llm_startup())
+
+    def stop_service(self) -> None:
+        self.abort("Shutdown")
+        if self._loop and self._loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(self._llm.close(), self._loop)
+            try:
+                fut.result(timeout=1.5)
+            except Exception:
+                pass
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread:
+            self._thread.join(timeout=2.0)
+
+    def _run_loop_thread(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        self._ready.set()
+        try:
+            self._loop.run_forever()
+        finally:
+            self._loop.close()
+
+    def _schedule(self, coro) -> None:
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+    async def _probe_llm_startup(self) -> None:
+        try:
+            info = await self._llm.ensure_ready()
+            self._cb.on_model_ready(info)
+            mode = "Hybrid Vision + UIA" if self._llm.vision_available else "Hyper-Fast UIA Mode"
+            self._cb.on_log("system", f"Connected to {info.id} ({mode})")
+        except Exception as exc:
+            self._cb.on_log("warn", str(exc))
+
+    def refresh_models(self, on_done: Callable[[list[str], str], None]) -> None:
+        async def _fetch() -> None:
+            try:
+                info = await self._llm.ensure_ready()
+                models = await self._llm.list_models()
+                on_done(models, info.id)
+            except Exception:
+                on_done([], "")
+
+        self._schedule(_fetch())
+
+    def switch_model(self, model_id: str) -> None:
+        info = self._llm.set_model(model_id)
+        self._cb.on_model_ready(info)
+        mode = "Hybrid Vision + UIA" if self._llm.vision_available else "Hyper-Fast UIA Mode"
+        self._cb.on_log("system", f"Switched model to {info.id} ({mode})")
+
+    def set_speed_preset(self, preset: str) -> None:
+        if preset in ("turbo", "fast", "careful"):
+            self._cfg.speed.preset = preset  # type: ignore[assignment]
+            self._cb.on_log("system", f"Speed preset: {preset.upper()}")
+
+    def submit_command(self, text: str) -> None:
+        """Start a new goal, answer a confirmation gate, or steer an already-running task live."""
+        cleaned = text.strip()
+        if not cleaned:
+            return
+
+        # Voice/text confirmation shortcut when paused on safety gate
+        if self._awaiting_confirm:
+            low = cleaned.lower()
+            if any(w in low for w in ("yes", "confirm", "approve", "go ahead", "do it", "proceed", "ok")):
+                self.resolve_confirmation(True)
+                return
+            if any(w in low for w in ("no", "cancel", "stop", "deny", "abort", "don't")):
+                self.resolve_confirmation(False)
+                return
+
+        if self._is_running:
+            with self._steering_lock:
+                self._pending_steering = cleaned
+            self._batch_cancel.set()
+            self._cb.on_log("steer", f"Mid-task steering: {cleaned}")
+            return
+
+        self._schedule(self._launch_task(cleaned))
+
+    def resolve_confirmation(self, approved: bool) -> None:
+        if not self._awaiting_confirm:
+            return
+        self._confirm_approved = approved
+        self._awaiting_confirm = False
+        self._confirm_event.set()
+
+    def abort(self, reason: str = "Stopped by user") -> None:
+        self._monitor.abort_event.set()
+        self._monitor.set_agent_acting(False)
+        self._batch_cancel.set()
+        if self._awaiting_confirm:
+            self._confirm_approved = False
+            self._awaiting_confirm = False
+            self._confirm_event.set()
+
+        if self._loop and self._loop.is_running():
+            def _cancel_task() -> None:
+                if self._active_task and not self._active_task.done():
+                    self._active_task.cancel()
+
+            self._loop.call_soon_threadsafe(_cancel_task)
+        self._is_running = False
+        self._cb.on_state("override" if "mouse" in reason.lower() else "idle", reason)
+        self._cb.on_log("warn", reason)
+
+    async def _launch_task(self, goal: str) -> None:
+        if self._active_task and not self._active_task.done():
+            self._active_task.cancel()
+            try:
+                await self._active_task
+            except asyncio.CancelledError:
+                pass
+        self._active_task = asyncio.current_task()
+        await self._execute_goal(goal)
+
+    def _compute_apm(self) -> float:
+        now = time.perf_counter()
+        while self._action_timestamps and (now - self._action_timestamps[0]) > 30.0:
+            self._action_timestamps.popleft()
+        if len(self._action_timestamps) < 2:
+            return len(self._action_timestamps) * 60.0
+        span = max(0.5, now - self._action_timestamps[0])
+        return min(999.0, (len(self._action_timestamps) / span) * 60.0)
+
+    def _resolve_coordinates(
+        self,
+        action: dict[str, Any],
+        frame: CapturedFrame | None,
+        kx: str = "x",
+        ky: str = "y",
+    ) -> tuple[int, int]:
+        raw_x = float(action.get(kx, 0))
+        raw_y = float(action.get(ky, 0))
+        normalized = bool(action.get("normalized", True))
+        if normalized and 0.0 <= raw_x <= 1000.0 and 0.0 <= raw_y <= 1000.0:
+            if frame is not None:
+                return frame.normalized_to_screen(raw_x, raw_y, 1000.0)
+            sw, sh = get_primary_screen_size()
+            return int(round((raw_x / 1000.0) * sw)), int(round((raw_y / 1000.0) * sh))
+        return int(round(raw_x)), int(round(raw_y))
+
+    async def _execute_goal(self, goal: str) -> None:
+        self._is_running = True
+        self._monitor.abort_event.clear()
+        self._batch_cancel.clear()
+        history: list[str] = []
+        recent_sigs: list[str] = []
+        force_vision_next = False
+        current_goal = goal
+
+        self._cb.on_state("acting", f"Running: {goal}")
+        self._cb.on_log("user", goal)
+
+        try:
+            info = await self._llm.ensure_ready()
+            self._cb.on_model_ready(info)
+        except Exception as exc:
+            self._cb.on_state("idle", "LLM server unavailable")
+            self._cb.on_log("error", str(exc))
+            self._is_running = False
+            return
+
+        try:
+            for step in range(1, self._cfg.speed.max_steps_per_task + 1):
+                if self._monitor.abort_event.is_set():
+                    break
+
+                # Consume any live mid-task steering instruction
+                steering_note: str | None = None
+                with self._steering_lock:
+                    if self._pending_steering:
+                        steering_note = self._pending_steering
+                        self._pending_steering = None
+                        current_goal = f"{current_goal} (Updated: {steering_note})"
+                self._batch_cancel.clear()
+
+                t_step = time.perf_counter()
+
+                # 1. Capture perception bundle (Tier 1 UIA or Tier 2 Vision+UIA)
+                bundle = await asyncio.to_thread(
+                    self._router.capture_step,
+                    current_goal,
+                    self._llm.vision_available,
+                    force_vision_next,
+                )
+                force_vision_next = False
+
+                baseline_thumb = await asyncio.to_thread(self._capturer.grab_thumbnail)
+
+                user_prompt = build_step_message(
+                    goal=current_goal,
+                    step_num=step,
+                    uia_text=bundle.uia.format_for_prompt(vision_only_surface=bundle.vision_only_surface),
+                    recent_history=history,
+                    steering_note=steering_note,
+                    has_image=bool(bundle.image_data_uri),
+                    vision_available=self._llm.vision_available,
+                )
+
+                # 2. Stream actions from local LLM and execute EACH action the millisecond it arrives!
+                metrics = StreamMetrics()
+                executed_in_step = 0
+                task_finished = False
+                should_settle = False
+                tier_used = bundle.tier
+
+                self._monitor.set_agent_acting(True)
+
+                async for action in self._llm.stream_actions(
+                    system_prompt=SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    image_data_uri=bundle.image_data_uri,
+                    metrics=metrics,
+                ):
+                    if self._monitor.abort_event.is_set() or self._batch_cancel.is_set():
+                        break
+                    if executed_in_step >= self._cfg.speed.max_batch_actions:
+                        break
+
+                    op = action.get("op", "")
+                    if op in ("open_app", "open_url", "focus_window"):
+                        tier_used = "Tier 0 OS"
+
+                    if op == "done":
+                        summary = str(action.get("summary") or "Task complete.")
+                        self._cb.on_log("done", summary)
+                        self._cb.on_state("idle", summary)
+                        self._cb.on_speak(summary)
+                        task_finished = True
+                        break
+
+                    if op == "ask":
+                        q = str(action.get("question") or "Need clarification.")
+                        self._cb.on_log("ask", q)
+                        self._cb.on_state("idle", q)
+                        self._cb.on_speak(q)
+                        task_finished = True
+                        break
+
+                    if op == "say":
+                        msg = str(action.get("text") or "")
+                        if msg:
+                            self._cb.on_log("say", msg)
+                            self._cb.on_speak(msg)
+                        continue
+
+                    if op == "look":
+                        force_vision_next = True
+                        history.append("step: requested vision screenshot")
+                        if not self._llm.vision_available:
+                            self._cb.on_log(
+                                "warn",
+                                "Model requested vision, but active model has no vision encoder. Load Qwen3-VL / Fara-7B or Bonsai mmproj.",
+                            )
+                        break
+
+                    if op == "annotate":
+                        ax, ay = self._resolve_coordinates(action, bundle.frame)
+                        sw, sh = get_primary_screen_size()
+                        w_raw = float(action.get("w", 140))
+                        h_raw = float(action.get("h", 44))
+                        if action.get("normalized", True) and w_raw <= 1000 and h_raw <= 1000:
+                            aw = int(round((w_raw / 1000.0) * (bundle.frame.width if bundle.frame else sw)))
+                            ah = int(round((h_raw / 1000.0) * (bundle.frame.height if bundle.frame else sh)))
+                        else:
+                            aw, ah = int(round(w_raw)), int(round(h_raw))
+                        label = str(action.get("text") or "")
+                        shape = str(action.get("shape") or "box").lower()
+                        self._cb.on_annotation(ax, ay, max(40, aw), max(24, ah), label, shape)
+                        self._cb.on_log("action", f'Annotate ({shape}) "{label}" at ({ax},{ay})')
+                        history.append(f'annotate({shape}, "{label}")')
+                        executed_in_step += 1
+                        continue
+
+                    # Pre-execution safety check (Confirm-Before-Fire Gate)
+                    resolved_xy = None
+                    if op == "click":
+                        resolved_xy = self._resolve_coordinates(action, bundle.frame)
+                    risk = assess_action_risk(action, bundle.uia, self._cfg.safety, resolved_xy=resolved_xy)
+
+                    if risk.requires_confirm:
+                        self._monitor.set_agent_acting(False)
+                        self._awaiting_confirm = True
+                        self._confirm_event.clear()
+                        self._confirm_approved = False
+                        if risk.target_rect:
+                            l, t, r, b = risk.target_rect
+                            self._cb.on_highlight(l, t, r, b, f"CONFIRM: {risk.category.upper()}", "#ff4d6d")
+                        self._cb.on_state("confirm", risk.reason)
+                        self._cb.on_confirm_needed(risk)
+                        self._cb.on_speak(f"Confirm {risk.category}: {risk.reason}. Say yes to approve or no to cancel.")
+
+                        # Wait asynchronously for user confirmation
+                        approved = await asyncio.to_thread(self._wait_confirm)
+                        if not approved or self._monitor.abort_event.is_set():
+                            self._cb.on_log("warn", f"Cancelled high-risk action: {risk.action_summary}")
+                            self._cb.on_state("idle", "Action cancelled by user")
+                            task_finished = True
+                            break
+                        self._cb.on_state("acting", f"Approved: {risk.action_summary}")
+                        self._monitor.set_agent_acting(True)
+
+                    # Guard against repeating the exact same action 3x in a row
+                    action_sig = f"{op}:{summarize_action(action)}"
+                    if len(recent_sigs) >= 2 and recent_sigs[-1] == action_sig and recent_sigs[-2] == action_sig:
+                        self._cb.on_log("done", f"Completed (stopped repeating {summarize_action(action)})")
+                        self._cb.on_state("idle", "Task completed")
+                        task_finished = True
+                        break
+
+                    # Execute atomic action on worker thread
+                    ok, note = await asyncio.to_thread(
+                        self._dispatch_action, action, bundle.uia, bundle.frame
+                    )
+                    self._action_timestamps.append(time.perf_counter())
+                    executed_in_step += 1
+                    should_settle = True
+                    recent_sigs.append(action_sig)
+                    history.append(f"{op}: {note}")
+                    self._cb.on_log("action" if ok else "warn", note)
+
+                    if not ok or self._monitor.abort_event.is_set() or self._batch_cancel.is_set():
+                        break
+
+                    if self._cfg.speed.inter_action_delay_ms > 0:
+                        await asyncio.sleep(self._cfg.speed.inter_action_delay_ms / 1000.0)
+
+                self._monitor.set_agent_acting(False)
+
+                step_ms = (time.perf_counter() - t_step) * 1000.0
+                self._cb.on_telemetry(
+                    TelemetryEvent(
+                        tier=tier_used,
+                        step_num=step,
+                        uia_ms=bundle.uia.extract_ms,
+                        capture_ms=bundle.capture_ms,
+                        ttfa_ms=metrics.ttfa_ms or metrics.ttft_ms,
+                        step_ms=step_ms,
+                        apm=self._compute_apm(),
+                        model_id=info.id,
+                        vision_active=metrics.vision_used,
+                    )
+                )
+
+                if task_finished or self._monitor.abort_event.is_set():
+                    break
+
+                # If user steered mid-batch, jump straight to next step without waiting
+                if self._batch_cancel.is_set():
+                    continue
+
+                if executed_in_step == 0 and not force_vision_next:
+                    self._cb.on_log("warn", "Model returned no actionable JSON — stopping step loop.")
+                    self._cb.on_state("idle", "No action emitted")
+                    break
+
+                # 3. Zero-blind-sleep visual diff settle
+                if should_settle:
+                    await asyncio.to_thread(
+                        wait_for_ui_settle,
+                        self._capturer.grab_thumbnail,
+                        baseline_thumb,
+                        self._cfg.speed.settle_poll_ms,
+                        self._cfg.speed.settle_stable_ms,
+                        self._cfg.speed.settle_max_wait_ms,
+                        150,
+                        self._monitor.abort_event,
+                    )
+            else:
+                self._cb.on_state("idle", f"Reached step limit ({self._cfg.speed.max_steps_per_task})")
+                self._cb.on_log("warn", "Paused at step limit — send a follow-up to continue.")
+        except asyncio.CancelledError:
+            self._cb.on_state("idle", "Task cancelled")
+        except Exception as exc:
+            self._cb.on_state("idle", f"Error: {exc}")
+            self._cb.on_log("error", f"Agent error: {exc}")
+        finally:
+            self._monitor.set_agent_acting(False)
+            self._is_running = False
+
+    def _wait_confirm(self) -> bool:
+        timeout = self._cfg.safety.confirm_timeout_seconds
+        if timeout > 0:
+            self._confirm_event.wait(timeout=timeout)
+        else:
+            self._confirm_event.wait()
+        return self._confirm_approved
+
+    def _dispatch_action(self, action: dict[str, Any], uia_snap, frame: CapturedFrame | None) -> tuple[bool, str]:
+        op = action.get("op", "")
+        glide = self._cfg.speed.mouse_glide_ms
+
+        if op == "open_app":
+            return self._executor.open_app(str(action.get("name", "")))
+        if op == "open_url":
+            return self._executor.open_url(str(action.get("url", "")))
+        if op == "focus_window":
+            return self._executor.focus_window(str(action.get("query", "")))
+
+        if op in ("click_id", "type_id"):
+            try:
+                elem_id = int(action["id"])
+            except Exception:
+                return False, "Missing valid element id"
+            el = uia_snap.get_by_id(elem_id)
+            if el is None:
+                return False, f"Element #{elem_id} not found in current UIA tree"
+            l, t, r, b = el.rect
+            self._cb.on_highlight(l, t, r, b, el.name or f"#{el.id}", "#00e5ff")
+            self._cb.on_reticle(el.cx, el.cy, el.name or f"#{el.id}")
+            clicks = int(action.get("clicks", 1))
+            btn = str(action.get("button", "left"))
+            if not self._executor.click(el.cx, el.cy, button=btn, clicks=clicks, glide_ms=glide):
+                return False, "Aborted during click"
+            if op == "type_id":
+                if action.get("clear"):
+                    time.sleep(0.02)
+                    self._executor.hotkey("ctrl+a")
+                    time.sleep(0.015)
+                text = str(action.get("text", ""))
+                enter = bool(action.get("enter", False))
+                ok = self._executor.type_text(text, press_enter=enter)
+                return ok, summarize_action(action, el)
+            return True, summarize_action(action, el)
+
+        if op == "click":
+            x, y = self._resolve_coordinates(action, frame)
+            self._cb.on_reticle(x, y, "click")
+            ok = self._executor.click(
+                x,
+                y,
+                button=str(action.get("button", "left")),
+                clicks=int(action.get("clicks", 1)),
+                glide_ms=glide,
+            )
+            return ok, f"Click ({x},{y})"
+
+        if op == "drag":
+            x1, y1 = self._resolve_coordinates(action, frame, "x1", "y1")
+            x2, y2 = self._resolve_coordinates(action, frame, "x2", "y2")
+            self._cb.on_reticle(x1, y1, "drag")
+            ok = self._executor.drag(x1, y1, x2, y2)
+            self._cb.on_reticle(x2, y2, "drop")
+            return ok, f"Drag ({x1},{y1})→({x2},{y2})"
+
+        if op == "scroll":
+            direction = str(action.get("direction", "")).lower().strip()
+            amount = abs(int(action.get("amount", 6)))
+            if direction == "down":
+                delta = -max(3, amount)
+            elif direction == "up":
+                delta = max(3, amount)
+            else:
+                raw_d = int(action.get("delta", -6))
+                delta = -max(3, abs(raw_d) if abs(raw_d) <= 20 else 6) if raw_d < 0 else (max(3, raw_d) if raw_d <= 20 else 6)
+            x = y = None
+            if "x" in action and "y" in action:
+                x, y = self._resolve_coordinates(action, frame)
+            elif uia_snap and uia_snap.window:
+                l, t, r, b = uia_snap.window.rect
+                x, y = (l + r) // 2, (t + b) // 2
+            ok = self._executor.scroll(delta, x=x, y=y, horizontal=bool(action.get("horizontal", False)))
+            return ok, f"Scroll {'down' if delta < 0 else 'up'} ({abs(delta)})"
+
+        if op == "type":
+            text = str(action.get("text", ""))
+            enter = bool(action.get("enter", False))
+            ok = self._executor.type_text(text, press_enter=enter)
+            return ok, summarize_action(action)
+
+        if op == "hotkey":
+            keys = str(action.get("keys", ""))
+            ok = self._executor.hotkey(keys)
+            return ok, f"Hotkey {keys}"
+
+        if op == "key":
+            key = str(action.get("key", ""))
+            ok = self._executor.press_key(key)
+            return ok, f"Key {key}"
+
+        if op == "wait":
+            ms = int(action.get("ms", 250))
+            ok = self._executor.interruptible_wait(ms)
+            return ok, f"Wait {ms}ms"
+
+        return False, f"Unknown op '{op}'"

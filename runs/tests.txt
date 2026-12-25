@@ -1,0 +1,41 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- C:\Users\xmadx\.gemini\antigravity\scratch\freefall\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Users\xmadx\.gemini\antigravity\scratch\freefall
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0, huggingface_hub-2.8.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 29 items
+
+tests/test_client.py::test_prefers_loaded_and_vram_friendly_models_over_oversized PASSED [  3%]
+tests/test_client.py::test_detects_vlm_vs_llm_authoritatively PASSED     [  6%]
+tests/test_client.py::test_launcher_discovers_local_cuda_llama_and_gguf PASSED [ 10%]
+tests/test_core.py::test_win32_sendinput_struct_size PASSED              [ 13%]
+tests/test_core.py::test_screen_to_absolute_bounds PASSED                [ 17%]
+tests/test_core.py::test_visual_diff_and_settle_fast_exit PASSED         [ 20%]
+tests/test_core.py::test_visual_diff_instant_abort PASSED                [ 24%]
+tests/test_core.py::test_uia_filter_masks_passwords_and_prioritizes_focus PASSED [ 27%]
+tests/test_core.py::test_captured_frame_encode_and_coordinate_mapping PASSED [ 31%]
+tests/test_core.py::test_voice_fft_spectrum_bands PASSED                 [ 34%]
+tests/test_grounding.py::test_pixel_regions_use_crop_origin_and_safety PASSED [ 37%]
+tests/test_grounding.py::test_click_history_distinguishes_menu_gestures PASSED [ 41%]
+tests/test_grounding.py::test_stale_window_does_not_receive_input PASSED [ 44%]
+tests/test_grounding.py::test_negative_confirmation_cannot_be_approved_by_substring PASSED [ 48%]
+tests/test_grounding.py::test_released_speech_preview_never_submits PASSED [ 51%]
+tests/test_grounding.py::test_preview_is_display_only PASSED             [ 55%]
+tests/test_grounding.py::test_popup_dismissal_rechecks_position PASSED   [ 58%]
+tests/test_grounding.py::test_ui_only_surface_preserves_source_labels PASSED [ 62%]
+tests/test_grounding.py::test_ptt_limit_cannot_auto_submit PASSED        [ 65%]
+tests/test_grounding.py::test_unicode_packet_surrogate_pair PASSED       [ 68%]
+tests/test_grounding.py::test_native_selection_is_one_undoable_edit PASSED [ 72%]
+tests/test_grounding.py::test_native_edit_rejects_focus_change PASSED    [ 75%]
+tests/test_parser.py::test_incremental_streaming_emits_before_completion PASSED [ 79%]
+tests/test_parser.py::test_strips_think_blocks_across_chunks PASSED      [ 82%]
+tests/test_parser.py::test_handles_wrapper_and_markdown_fences PASSED    [ 86%]
+tests/test_safety.py::test_blocks_financial_button_via_id_and_spatial_hit PASSED [ 89%]
+tests/test_safety.py::test_blocks_outgoing_send_and_ctrl_enter PASSED    [ 93%]
+tests/test_safety.py::test_blocks_password_and_destructive_shell PASSED  [ 96%]
+tests/test_safety.py::test_allows_safe_actions PASSED                    [100%]
+
+============================= 29 passed in 0.65s ==============================

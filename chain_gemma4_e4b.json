@@ -1,0 +1,52 @@
+{
+  "suite": "live_speculative_youtube_chain",
+  "model": "gemma-4-E4B-it-Q4_0.gguf",
+  "direct_resolver": false,
+  "turns_passed": 1,
+  "turns_total": 3,
+  "post_speech_wall_s": 14.16,
+  "turns": [
+    {
+      "turn": 1,
+      "name": "Speculative_Chrome_YouTube_Cleetus",
+      "prompt": "Open Google Chrome, go to YouTube, and play the newest Cleetus McFarland video",
+      "passed": false,
+      "speculative_actions": [
+        "open_app:Launched C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe (12ms)",
+        "open_url:Opened https://www.youtube.com in chrome (10ms)"
+      ],
+      "speculative_ms": 12.0,
+      "post_speech_s": 4.7,
+      "steps": 4,
+      "vision_steps": 4,
+      "avg_reaction_ms": 1089.4,
+      "detail": "proc=chrome.exe, title='Google - Google Chrome', url='google.com'"
+    },
+    {
+      "turn": 2,
+      "name": "FollowUp_Close_It_Out",
+      "prompt": "Alright close it out",
+      "passed": true,
+      "speculative_actions": [],
+      "speculative_ms": 0.0,
+      "post_speech_s": 1.0,
+      "steps": 2,
+      "vision_steps": 1,
+      "avg_reaction_ms": 425.0,
+      "detail": "before='Google - Google Chrome' -> after='(18) YouTube - Google Chrome'"
+    },
+    {
+      "turn": 3,
+      "name": "Chained_Calculator_Percent",
+      "prompt": "Now open Calculator, figure out what 18 percent of 475 is, and copy the answer.",
+      "passed": false,
+      "speculative_actions": [],
+      "speculative_ms": 0.0,
+      "post_speech_s": 8.46,
+      "steps": 16,
+      "vision_steps": 3,
+      "avg_reaction_ms": 296.4,
+      "detail": "clipboard=''"
+    }
+  ]
+}

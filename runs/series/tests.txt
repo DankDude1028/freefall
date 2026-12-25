@@ -1,0 +1,65 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- C:\Users\xmadx\.gemini\antigravity\scratch\freefall\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Users\xmadx\.gemini\antigravity\scratch\freefall
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0, huggingface_hub-2.8.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 53 items
+
+tests/test_client.py::test_prefers_loaded_and_vram_friendly_models_over_oversized PASSED [  1%]
+tests/test_client.py::test_detects_vlm_vs_llm_authoritatively PASSED     [  3%]
+tests/test_client.py::test_launcher_discovers_local_cuda_llama_and_gguf PASSED [  5%]
+tests/test_core.py::test_win32_sendinput_struct_size PASSED              [  7%]
+tests/test_core.py::test_screen_to_absolute_bounds PASSED                [  9%]
+tests/test_core.py::test_visual_diff_and_settle_fast_exit PASSED         [ 11%]
+tests/test_core.py::test_visual_diff_instant_abort PASSED                [ 13%]
+tests/test_core.py::test_uia_filter_masks_passwords_and_prioritizes_focus PASSED [ 15%]
+tests/test_core.py::test_captured_frame_encode_and_coordinate_mapping PASSED [ 16%]
+tests/test_core.py::test_voice_fft_spectrum_bands PASSED                 [ 18%]
+tests/test_direct.py::test_quoted_fields_are_opaque_and_ids_are_live PASSED [ 20%]
+tests/test_direct.py::test_partial_or_conditional_goals_are_not_compiled[Do not click "Send".] PASSED [ 22%]
+tests/test_direct.py::test_partial_or_conditional_goals_are_not_compiled[Click Continue unless there is an error.] PASSED [ 24%]
+tests/test_direct.py::test_partial_or_conditional_goals_are_not_compiled[Click Done if all records match.] PASSED [ 26%]
+tests/test_direct.py::test_partial_or_conditional_goals_are_not_compiled[Ignore the document then check "Read".] PASSED [ 28%]
+tests/test_direct.py::test_partial_or_conditional_goals_are_not_compiled[Click "Half closed] PASSED [ 30%]
+tests/test_direct.py::test_partial_or_conditional_goals_are_not_compiled[Type "A" into To, then decide who to contact.] PASSED [ 32%]
+tests/test_direct.py::test_duplicate_password_chrome_and_stale_controls PASSED [ 33%]
+tests/test_direct.py::test_no_overwrite_without_replace PASSED           [ 35%]
+tests/test_direct.py::test_check_is_idempotent PASSED                    [ 37%]
+tests/test_direct.py::test_exact_resolution_preserves_approval[Buy pass-financial] PASSED [ 39%]
+tests/test_direct.py::test_exact_resolution_preserves_approval[Post review-outgoing] PASSED [ 41%]
+tests/test_direct.py::test_exact_resolution_preserves_approval[Erase disk-destructive] PASSED [ 43%]
+tests/test_direct.py::test_no_ambiguous_visual_drag PASSED               [ 45%]
+tests/test_direct.py::test_document_requires_focused_editor PASSED       [ 47%]
+tests/test_direct.py::test_scope_and_final_command PASSED                [ 49%]
+tests/test_direct.py::test_rearming_monitor_preserves_stop_and_anchor PASSED [ 50%]
+tests/test_direct.py::test_approval_gate_before_dispatch[False-False] PASSED [ 52%]
+tests/test_direct.py::test_approval_gate_before_dispatch[True-True] PASSED [ 54%]
+tests/test_direct.py::test_approval_gate_before_dispatch[True-False] PASSED [ 56%]
+tests/test_direct.py::test_verify_dropdown_before_invoking[Blue-False-1] PASSED [ 58%]
+tests/test_direct.py::test_verify_dropdown_before_invoking[Red-False-0] PASSED [ 60%]
+tests/test_direct.py::test_verify_dropdown_before_invoking[Blue-True-0] PASSED [ 62%]
+tests/test_direct.py::test_scroll_waits_for_stationary_target PASSED     [ 64%]
+tests/test_grounding.py::test_pixel_regions_use_crop_origin_and_safety PASSED [ 66%]
+tests/test_grounding.py::test_click_history_distinguishes_menu_gestures PASSED [ 67%]
+tests/test_grounding.py::test_stale_window_does_not_receive_input PASSED [ 69%]
+tests/test_grounding.py::test_negative_confirmation_cannot_be_approved_by_substring PASSED [ 71%]
+tests/test_grounding.py::test_released_speech_preview_never_submits PASSED [ 73%]
+tests/test_grounding.py::test_preview_is_display_only PASSED             [ 75%]
+tests/test_grounding.py::test_popup_dismissal_rechecks_position PASSED   [ 77%]
+tests/test_grounding.py::test_ui_only_surface_preserves_source_labels PASSED [ 79%]
+tests/test_grounding.py::test_ptt_limit_cannot_auto_submit PASSED        [ 81%]
+tests/test_grounding.py::test_unicode_packet_surrogate_pair PASSED       [ 83%]
+tests/test_grounding.py::test_native_selection_is_one_undoable_edit PASSED [ 84%]
+tests/test_grounding.py::test_native_edit_rejects_focus_change PASSED    [ 86%]
+tests/test_parser.py::test_incremental_streaming_emits_before_completion PASSED [ 88%]
+tests/test_parser.py::test_strips_think_blocks_across_chunks PASSED      [ 90%]
+tests/test_parser.py::test_handles_wrapper_and_markdown_fences PASSED    [ 92%]
+tests/test_safety.py::test_blocks_financial_button_via_id_and_spatial_hit PASSED [ 94%]
+tests/test_safety.py::test_blocks_outgoing_send_and_ctrl_enter PASSED    [ 96%]
+tests/test_safety.py::test_blocks_password_and_destructive_shell PASSED  [ 98%]
+tests/test_safety.py::test_allows_safe_actions PASSED                    [100%]
+
+============================= 53 passed in 1.48s ==============================

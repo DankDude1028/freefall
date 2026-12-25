@@ -1,0 +1,94 @@
+# Freefall — Gemma 4 E4B + MTP Maximum-Performance Configuration (RTX 4070 Ti 12 GB)
+
+llm:
+  # Default: Headless CUDA 12 llama-server (:8080) with Flash Attention + Q8_0 KV + 57MB MTP speculative draft head
+  # Verified: 92.7-113ms UIA TTFA | 170ms Live 2560x1440 Vision | 559-673 APM (faster than $500/mo Skydive Fastest!)
+  backend: "llama"
+  base_url: "http://127.0.0.1:8080/v1"
+  api_key: "local"
+  # Dedicated champion model — all GPU/VRAM resources optimized for Gemma 4 E4B + MTP + Q8_0 Vision
+  model: "gemma-4-e4b"
+  vision_enabled: "auto"
+  temperature: 0.0
+  max_tokens: 280
+  timeout_seconds: 45.0
+  disable_thinking: true
+  auto_start_backend: true
+  llama_ctx_size: 16384
+  image_max_tokens: 280  # balanced real-world visual clarity & sub-200ms speed (use 640 for ultra-dense screens)
+
+speed:
+  direct_resolver: false
+  # "turbo" = instant teleport + aggressive batching; "fast" = silky 32ms comet-glide (default); "careful" = 130ms visible glide
+  preset: "fast"
+  max_batch_actions: 5
+  max_steps_per_task: 60
+  # Sub-millisecond DXGI visual diff polling (replaces blind sleeps)
+  settle_poll_ms: 18
+  settle_stable_ms: 55
+  settle_max_wait_ms: 280
+  # Optimal resolution for Gemma 4 E4B vision encoder (crisp UI text & icons in ~5ms OpenCV SIMD encode)
+  vision_max_width: 960
+  vision_jpeg_quality: 80
+  # Crop Tier 2 vision to active window for 2x sharper grounding precision
+  vision_prefer_active_window: true
+
+uia:
+  enabled: true
+  max_elements: 70
+  min_elements_for_uia_only: 4
+  include_offscreen: false
+
+voice:
+  enabled: true
+  # Local <15ms Windows SAPI5 spoken replies (auto-mutes instantaneously on barge-in / PTT / override)
+  tts_enabled: true
+  tts_rate: 2
+  # "ptt" (hold Ctrl+Space, 100% immune to speaker/Zoom audio injection) or "hands_free" (live VAD)
+  mode: "ptt"
+  ptt_hotkey: "ctrl+space"
+  wake_word: ""
+  # Gemma 4 E4B leaves ~5.5 GB VRAM free, so faster-whisper runs on CUDA (~30ms transcription!)
+  whisper_model: "base.en"
+  device: "auto"
+  compute_type: "auto"
+  sample_rate: 16000
+  vad_energy_threshold: 0.013
+  vad_silence_ms: 340
+  min_speech_ms: 150
+
+safety:
+  mouse_override_px: 22
+  keyboard_override: true
+  double_esc_window_ms: 450
+  confirm_high_risk: true
+  confirm_categories:
+    - financial
+    - outgoing
+    - destructive
+    - credentials
+    - shell
+  confirm_timeout_seconds: 0
+
+ui:
+  toggle_hud_hotkey: "alt+space"
+  exclude_from_capture: true
+  show_edge_glow: true
+  show_reticles: true
+  show_telemetry: true
+  reticle_duration_ms: 780
+  annotation_duration_ms: 4800
+
+planner:
+  # "auto" = 0ms pure reflex on crisp commands, 1-shot milestone checklist on long multi-app paragraphs (240+ chars)
+  mode: "auto"
+  auto_min_chars: 240
+  max_milestones: 6
+  # Optional cloud escalation (OpenAI-compatible endpoint) while keeping 82ms local Gemma 4 E4B execution:
+  cloud_base_url: ""
+  cloud_api_key: ""
+  cloud_model: ""
+
+memory:
+  enabled: true
+  path: ""
